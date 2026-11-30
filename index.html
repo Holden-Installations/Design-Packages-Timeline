@@ -1920,6 +1920,24 @@
         font-size: 10px;
         font-weight: 800;
       }
+      /* CHANGE 6: note on packages with no Projected Finish on the board */
+      .no-projection-note {
+        display: inline-flex;
+        align-items: center;
+        width: fit-content;
+        margin-top: 4px;
+        padding: 3px 8px;
+        border: 1px dashed var(--text3);
+        border-radius: 999px;
+        background: var(--bg);
+        color: var(--text2);
+        font-size: 9px;
+        font-weight: 700;
+        line-height: 1.2;
+        text-transform: uppercase;
+        letter-spacing: 0.035em;
+        cursor: help;
+      }
       .ordered-risk-badge {
         display: inline-flex;
         align-items: center;
@@ -5659,7 +5677,7 @@
         var dateLabel = null;
 
         if (!issuedDate) {
-          dueDate = it.planned || colPlanned || null;
+          dueDate = it.planned || null; // own Planned Issue Date only
           kind = "not-issued";
           dateLabel = "Planned";
         } else if (it.statusRec === "C" && it.cmtsRec) {
@@ -5811,7 +5829,7 @@
           var live = revs[revs.length - 1];
           var prev = revs.length > 1 ? revs[revs.length - 2] : null;
           var issuedDate = effectiveIssuedDate(live);
-          var initialPlanned = live.planned || colPlanned || null;
+          var initialPlanned = live.planned || null;
           var revisionDisplayState = getRevisionDisplayState(revs, live);
           var prevStatus = revisionDisplayState.previousStatus || "";
 
@@ -5867,7 +5885,7 @@
                 cellState.dot = "C";
                 cellState.status = "Reissue required";
                 cellState.sCls = "sr";
-                var reissueDue = live.nextRevPlanned || colPlanned;
+                var reissueDue = live.nextRevPlanned || null;
                 cellState.planned = initialPlanned;
                 cellState.pCls =
                   reissueDue && reissueDue < asOfDate ? "sr" : "";
@@ -5996,7 +6014,7 @@
               }
             }
           } else {
-            var planDate = live.planned || colPlanned;
+            var planDate = live.planned || null;
             if (planDate && planDate < asOfDate) {
               var dLate = wdays(planDate, asOfDate);
               var scenario =
@@ -6743,6 +6761,7 @@
             cfg.progressStart,
             cfg.planStart,
             cfg.critCO,
+            cfg.debugExtra || null, // DEBUG: board finish bar
           ]) || TODAY;
 
         var timelineEnd =
@@ -6754,6 +6773,7 @@
             progressRenderEndDate,
             cfg.critCO ? addWdays(cfg.critCO, 5) : null,
             cfg.showToday ? TODAY : null,
+            cfg.debugExtra || null, // DEBUG: board finish bar
           ]) || addWdays(timelineStart, 1);
 
         var totalSpan = wdays(timelineStart, timelineEnd);
@@ -7056,6 +7076,38 @@
             ? actualFinish || greyStartDate
             : addWdays(greyStartDate, remainingApprovalDays);
 
+        // CHANGE 4: the board is the source of the projected finish. The app's own
+        // calculation above is only a fallback when the board's Projected Finish
+        // Summary is blank, or once the whole package is complete.
+        var boardProjected = a.boardMeta && a.boardMeta.boardProjected;
+        if (boardProjected && !allPackageComplete) {
+          projectedFinish = boardProjected;
+          remainingApprovalDays =
+            boardProjected > greyStartDate ? wdays(greyStartDate, boardProjected) : 0;
+        }
+
+        // CHANGE 7: no design deliverables and no board Projected Finish. The only
+        // thing left is placing the call-off, so the grey bar runs to the call-off's
+        // planned date (latest unplaced call-off, else Planned Finish) - the same
+        // date the board's Float is measured from for these packages.
+        var coDueDate = null;
+        var noDesignPackage =
+          !boardProjected &&
+          (p.tsItems || []).length + (p.dwItems || []).length +
+            (p.calcItems || []).length + (p.smpItems || []).length === 0;
+        if (noDesignPackage && !coPlaced) {
+          (p.coItems || []).forEach(function (it) {
+            if (!it.issued && it.planned && (!coDueDate || it.planned > coDueDate)) {
+              coDueDate = it.planned;
+            }
+          });
+          coDueDate = coDueDate || plannedFinish;
+          if (coDueDate && coDueDate > greyStartDate) {
+            projectedFinish = coDueDate;
+            remainingApprovalDays = wdays(greyStartDate, coDueDate);
+          }
+        }
+
         var progressStart = workStart;
         var progressEndDate = allPackageComplete
           ? actualFinish
@@ -7071,6 +7123,11 @@
           finishDisplayDate = projectedFinish;
         } else if (allDesignComplete && !coPlaced) {
           finishLabel = "Call-off outstanding";
+          // CHANGE 7: show the call-off's planned date at the end of the grey bar.
+          if (coDueDate && coDueDate > greyStartDate) {
+            finishLabel = "Call-off due";
+            finishDisplayDate = coDueDate;
+          }
         } else if (remainingApprovalDays > 0) {
           finishLabel = "Finish";
           finishDisplayDate = projectedFinish;
@@ -7966,6 +8023,20 @@
           h += '<div class="ordered-risk-badge">Ordered at risk</div>';
         }
 
+        // CHANGE 6: flag packages the board has no Projected Finish for, so the
+        // team can check whether deliverables should be linked.
+        if (!a.isClosed && a.boardMeta && !a.boardMeta.boardProjected) {
+          var hasDesign =
+            (p.tsItems || []).length + (p.dwItems || []).length +
+            (p.calcItems || []).length + (p.smpItems || []).length > 0;
+          var npText = hasDesign ? "No projected finish" : "No design deliverables linked";
+          var npTip = (hasDesign
+            ? "Deliverables are linked, but none has a Projected Finish Date on the board. Check their current revisions."
+            : "No design deliverables are linked to this package.") +
+            " Float is measured from Planned Finish. Once a deliverable with a revision is linked, the package follows the normal Projected Finish logic from the next morning.";
+          h += '<div class="no-projection-note" title="' + attr(npTip) + '">' + npText + "</div>";
+        }
+
         var rfiSummary = summariseRfis(p, TODAY, a.isClosed);
         if (rfiSummary.overdue > 0) {
           h +=
@@ -8388,7 +8459,7 @@
         if (!c.hasItems) {
           return notApplicableHtml(label);
         }
-        var planStr = c.planned ? fmt(c.planned) : "—";
+        var planStr = c.planned ? fmt(c.planned) : "Not set";
         var dueHtml = dueInfoBadgeHtml(
           c.dueInfo || { text: "—", cls: "due-neutral" },
         );
@@ -8439,7 +8510,7 @@
         if (!c.hasItems) {
           return notApplicableHtml("RFIs");
         }
-        var planStr = c.planned ? fmt(c.planned) : "—";
+        var planStr = c.planned ? fmt(c.planned) : "Not set";
         var fHtml = floatPillHtml(c);
         var dcCls = severityDcClass(c.status, ["Closed", "Answered"], c.fCls);
 
@@ -8952,7 +9023,7 @@
               return;
 
             var ps = prevStatus(revs, live);
-            var planDate = live.planned || colPlanned;
+            var planDate = live.planned || null;
             var item = cleanActionItem(shortRef(live.ref), pkgName);
             var revision = live.rc ? live.rc : "—";
 
@@ -12621,6 +12692,8 @@ var M_PKG_COLS = {
   floatDays: { re: /^float\s*\(?\s*days?\s*\)?$/i },
   leadTime: { re: /supplier lead time/i },
   criticalCalloff: { re: /^critical call-?off date$/i },
+  boardActualFinish: { re: /^actual finish$/i }, // DEBUG: board's finish rollup (Date Comments Required)
+  projectedFinishSummary: { re: /^projected finish summary$/i }, // CHANGE 4: board's projected finish (latest across deliverables)
   rfis: { re: /^rfis?$/i, type: "board_relation" },
   procurement: { re: /^procurement$/i, type: "board_relation" },
   callOffs: { re: /call-?offs?$/i, type: "board_relation" },
@@ -13029,11 +13102,14 @@ function mBuildData() {
 
     // Lead time: Supplier Lead Time mirror, else Material Order "Lead Time (days)".
     var lead = mNum(g("leadTime"));
+    var dbgLeadBoard = lead; // DEBUG: lead time as the board column shows it
+    var dbgLeadProc = null; // DEBUG: largest lead time found on linked Procurement items
     L("procurement").forEach(function (id) {
       var rec = linked[id];
       if (!rec) return;
       var key = Object.keys(rec.f).find(function (t) { return /^lead time/.test(t); });
       var n = key ? mNum(rec.f[key]) : null;
+      if (n && (!dbgLeadProc || n > dbgLeadProc)) dbgLeadProc = n;
       if (n && (!lead || n > lead)) lead = n;
     });
     var leadKnown = !!(lead && lead > 0);
@@ -13046,6 +13122,7 @@ function mBuildData() {
     // the timeline still shows the buffer up to site install and the
     // critical zone after it. The float pill flags that lead time is missing.
     var critCO = mDate(g("criticalCalloff"));
+    var dbgCritBoard = critCO; // DEBUG: critical call-off as read from the board
     if (leadKnown) {
       if ((!critCO || (site && +critCO === +site)) && site) critCO = addWdays(site, -lead);
     } else {
@@ -13119,14 +13196,15 @@ function mBuildData() {
         // No linked revision yet — use the subitem's own mirrors.
         revs = [{
           ref: sub.name, title: s("title"), rev: 0, rc: s("revisionCode"),
-          planned: mDate(s("plannedIssue")) || plannedStart,
+          planned: mDate(s("plannedIssue")), // no fallback: blank stays blank (shown as "Not set")
           issued: mDate(s("actualIssue")), cmtsBy: mDate(s("commentsReqd")), cmtsRec: null,
           statusRec: "", constructionIssued: null, constructionFlag: 0, itemType: "", nextRevPlanned: null,
         }];
       }
       revs.forEach(function (r, idx) {
         r.rev = idx;
-        if (!r.planned) r.planned = plannedStart;
+        // No fallback to the package Planned Start: a revision without its own
+        // Planned Issue Date is shown as "Not set" rather than a borrowed date.
         var next = revs[idx + 1];
         r.nextRevPlanned = next ? next.planned : null;
         delete r._void;
@@ -13163,6 +13241,32 @@ function mBuildData() {
       section: mSection(g("state")),
       float: floatRaw !== "" && !isNaN(Number(floatRaw)) ? Number(floatRaw) : null,
       leadKnown: leadKnown,
+      // CHANGE 4: the board's Projected Finish Summary (latest date in the mirror), or null.
+      boardProjected: (function () {
+        var l = mDates(g("projectedFinishSummary"));
+        return l.length ? new Date(Math.max.apply(null, l.map(function (x) { return +x; }))) : null;
+      })(),
+      // DEBUG: raw board values, used only by the debug line under each bar
+      dbg: {
+        raw: {
+          state: g("state"),
+          float: floatRaw,
+          plannedStart: g("plannedStart"),
+          plannedFinish: g("plannedFinish"),
+          critCO: g("criticalCalloff"),
+          site: g("siteInstall"),
+          lead: g("leadTime"),
+          actualFinish: g("boardActualFinish"),
+          projectedSummary: g("projectedFinishSummary"),
+        },
+        plannedStart: plannedStart,
+        plannedFinish: plannedFinish,
+        critCO: dbgCritBoard,
+        site: site,
+        leadBoard: dbgLeadBoard,
+        leadProc: dbgLeadProc,
+        leadUsed: lead,
+      },
     };
   });
 
@@ -13185,12 +13289,36 @@ var _origComputePackageTimeline = computePackageTimeline;
 
 packageHasAnyTrackedItems = function () { return true; };
 
+// CHANGE 8: same completion test the timeline uses for its "Complete" label.
+// Design counts as finished when every deliverable's effective live revision is
+// complete - an unissued As-Built (e.g. AB01) after an approved revision does not
+// keep it open. Plus every call-off placed.
+function appPackageComplete(p, asOfDate) {
+  var hasAnyRecords =
+    ownItems(p.tsItems).length > 0 || ownItems(p.dwItems).length > 0 ||
+    ownItems(p.calcItems).length > 0 || ownItems(p.smpItems).length > 0 ||
+    (p.coItems || []).length > 0;
+  if (!hasAnyRecords) return false;
+  var live = getEffectiveLiveItems(deliverableItemsAsOf(p.tsItems, asOfDate)).concat(
+    getEffectiveLiveItems(deliverableItemsAsOf(p.dwItems, asOfDate)),
+    getEffectiveLiveItems(deliverableItemsAsOf(p.calcItems, asOfDate)),
+    getEffectiveLiveItems(deliverableItemsAsOf(p.smpItems, asOfDate))
+  );
+  var designDone = live.every(function (it) { return isCompleteItem(it); });
+  var co = calloffPlacementState(p, asOfDate);
+  var coDone = !co.required || co.allPlaced;
+  return designDone && coDone;
+}
+
 computeAssessedList = function (data, asOfDate) {
   return Object.values(data.pkgs).map(function (p) {
     var a = assess(p, asOfDate);
     a.pkg = p;
     var m = mState.meta[p.name] || {};
-    a.isClosed = m.section === "CLOSED";
+    // CHANGE 8: a package is closed when the board says Complete, OR when the
+    // app sees all design deliverables closed and all call-offs placed.
+    a.closedByApp = m.section !== "CLOSED" && appPackageComplete(p, asOfDate);
+    a.isClosed = m.section === "CLOSED" || a.closedByApp;
     if (m.section && m.section !== "CLOSED") a.section = m.section;
     if (m.float !== null && m.float !== undefined) a.minFloat = m.float;
     a.plannedNegFloat = m.leadKnown && m.float !== null && m.float < 0;
@@ -13505,6 +13633,189 @@ monday.listen("context", function () {
   mLoadedOnce = true;
   loadFromMonday();
 });
+
+// =====================================================================
+// DEBUG LINE (draft only)
+// Shows, under each package bar, the raw board values next to what the
+// app actually drew, and flags every place where the two differ.
+// Set DEBUG_LINES = false (or delete this block) before going live.
+// =====================================================================
+var DEBUG_LINES = false;
+
+(function () {
+  if (!DEBUG_LINES) return;
+
+  var css =
+    ".dbg{margin-top:6px;padding:6px 8px;border:1px dashed #94a3b8;border-radius:6px;background:#f8fafc;font-size:11px;line-height:1.45;color:#334155;cursor:auto;font-variant-numeric:tabular-nums}" +
+    ".dbg-row{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline}" +
+    ".dbg-row+.dbg-row{margin-top:3px}" +
+    ".dbg-h{font-weight:700;min-width:52px;color:#0f172a}" +
+    ".dbg-k{color:#64748b}" +
+    ".dbg-v{font-weight:600;color:#0f172a}" +
+    ".dbg-raw{color:#94a3b8;font-weight:400}" +
+    ".dbg-flag{padding:1px 6px;border-radius:4px;background:#fee2e2;color:#991b1b;font-weight:600}" +
+    ".dbg-ok{padding:1px 6px;border-radius:4px;background:#dcfce7;color:#166534;font-weight:600}" +
+    ".dbg-bars{position:relative;margin-top:6px}" +
+    ".dbg-bar{position:relative;height:10px;border-radius:5px;background:#e8edf2;margin-top:16px}" +
+    ".dbg-bar-fill{position:absolute;top:0;height:100%;border-radius:5px}" +
+    ".dbg-bar-fill.app{background:#9ca3af}" +
+    ".dbg-bar-fill.board{background:#7c3aed}" +
+    ".dbg-bar-lbl{position:absolute;bottom:12px;font-size:10px;font-weight:600;white-space:nowrap;color:#334155}" +
+    ".dbg-crit{position:absolute;top:-3px;bottom:-3px;width:2px;background:#c62828}" +
+    ".dbg-info{padding:1px 6px;border-radius:4px;background:#e0f2fe;color:#075985;font-weight:600}";
+  var st = document.createElement("style");
+  st.textContent = css;
+  document.head.appendChild(st);
+
+  function d(x) { return x ? fmt(x) + " " + x.getFullYear() : "blank"; }
+  function same(a, b) { return (!a && !b) || (a && b && +a === +b); }
+  function num(x) { return x === null || x === undefined ? "blank" : String(x); }
+  function cell(k, v, raw) {
+    var r = raw !== undefined && raw !== null && String(raw) !== String(v)
+      ? ' <span class="dbg-raw">(board text: "' + esc(raw || "") + '")</span>' : "";
+    return '<span><span class="dbg-k">' + k + ":</span> <span class=\"dbg-v\">" + esc(v) + "</span>" + r + "</span>";
+  }
+  function stateName(sec) {
+    return { MIT: "Mitigation", CRIT: "Approaching", PAST: "Past Planned", OK: "On Track", DRAFT: "Draft", CLOSED: "Closed" }[sec] || "unknown";
+  }
+
+  // Lets the debug bar widen the timeline so the board finish is never clipped.
+  var _prevBuild = buildTimelineModel;
+  buildTimelineModel = function (cfg) {
+    if (window.__dbgExtraDate) cfg = Object.assign({}, cfg, { debugExtra: window.__dbgExtraDate });
+    return _prevBuild(cfg);
+  };
+
+  // Board finish, exactly as the board / n8n work it out:
+  // latest date in the "Actual Finish" mirror, else Planned Finish.
+  function boardFinishOf(b) {
+    // Matches the board's Effective Finish Date since Change 2.
+    var list = mDates(b.raw.projectedSummary);
+    if (list.length) {
+      return { date: new Date(Math.max.apply(null, list.map(function (x) { return +x; }))), src: "Projected Finish Summary" };
+    }
+    return { date: b.plannedFinish, src: "Planned Finish (Projected Finish Summary blank)" };
+  }
+
+  var _prevCompute = computePackageTimeline;
+  computePackageTimeline = function (a) {
+    var m0 = a.boardMeta || {};
+    var bf = m0.dbg && !a.isClosed ? boardFinishOf(m0.dbg) : null;
+    window.__dbgExtraDate = bf ? bf.date : null;
+    var res;
+    try { res = _prevCompute(a); } finally { window.__dbgExtraDate = null; }
+    var m = m0;
+    var b = m.dbg;
+    if (!b || a.isClosed) return res;
+    var p = a.pkg;
+
+    var proj = res.projectedFinish;
+    var crit = p.critCO;
+    var gapWd = proj && crit ? wdays(proj, crit) : null;
+    var gapCal = proj && crit ? calDays(proj, crit) : null;
+    var critTodayWd = crit ? wdays(TODAY, crit) : null;
+    var critTodayCal = crit ? calDays(TODAY, crit) : null;
+
+    // What the bars on screen imply, using the same thresholds as the sections.
+    var barSec = null;
+    if (proj && crit && proj > crit) barSec = "MIT";
+    else if (gapWd !== null && gapWd <= 5) barSec = "CRIT";
+    else if (proj && res.plannedFinish && proj > res.plannedFinish) barSec = "PAST";
+    else if (proj) barSec = "OK";
+
+    var flags = [];
+    var notes = [];
+
+    var missingCols = Object.keys(M_PKG_COLS).filter(function (k) { return !mState.pkgCol[k]; });
+    if (missingCols.length) flags.push("Board column not found: " + missingCols.join(", "));
+
+    if (!same(b.critCO, crit)) {
+      flags.push("Critical CO: board " + d(b.critCO) + ", bar uses " + d(crit) + " (app recalculated as Site − lead time)");
+    }
+    if (b.leadProc && b.leadProc !== b.leadBoard) {
+      flags.push("Lead time: board " + num(b.leadBoard) + ", Procurement " + b.leadProc + ", app used " + num(b.leadUsed));
+    }
+    if (!m.leadKnown) notes.push("No lead time, so zones are drawn to Site Install");
+    if (!same(b.plannedStart, res.planStart)) {
+      flags.push("Plan start: board " + d(b.plannedStart) + ", bar uses " + d(res.planStart));
+    }
+    if (!same(b.plannedFinish, res.plannedFinish)) {
+      flags.push("Planned finish: board " + d(b.plannedFinish) + ", bar uses " + d(res.plannedFinish));
+    }
+    if (m.float === null || m.float === undefined) {
+      flags.push('Float not a number on the board ("' + (b.raw.float || "") + '")');
+    } else if (gapWd !== null && m.float !== gapWd) {
+      flags.push("Float: board " + m.float + "d, bar gap " + gapWd + " wd (difference " + (m.float - gapWd) + ")");
+    }
+    if (m.section && barSec && m.section !== barSec && m.section !== "DRAFT") {
+      flags.push("State: board " + stateName(m.section) + ", bars look like " + stateName(barSec));
+    }
+    if (!m.section) flags.push('Package State not recognised ("' + (b.raw.state || "") + '")');
+
+    // ---- Two comparison bars, on the same scale as the timeline above ----
+    var tl = res.tl;
+    var pct = function (x) {
+      return x ? clamp((wdays(tl.timelineStart, x) / tl.totalSpan) * 100, 0, 100) : 0;
+    };
+    function bar(cls, from, to, label) {
+      var l = pct(from), r = pct(to), w = Math.max(r - l, 0.6);
+      var lblPos = r > 75 ? "right:" + (100 - r) + "%" : "left:" + l + "%";
+      return '<div class="dbg-bar">' +
+        '<div class="dbg-bar-fill ' + cls + '" style="left:' + l + "%;width:" + w + '%"></div>' +
+        (crit ? '<div class="dbg-crit" style="left:' + pct(crit) + '%" title="Critical CO"></div>' : "") +
+        '<div class="dbg-bar-lbl" style="' + lblPos + '">' + esc(label) + "</div></div>";
+    }
+    var appFrom = res.projectedFinish && res.planStart && res.planStart < TODAY ? TODAY : res.planStart;
+    var bars = '<div class="dbg-bars" onclick="event.stopPropagation()">' +
+      bar("app", appFrom, proj, "App projected finish (from today): " + d(proj) +
+        (gapWd !== null ? "  |  float " + gapWd + " wd" : "")) +
+      bar("board", b.plannedStart || res.planStart, bf.date, "Board finish: " + d(bf.date) +
+        "  |  board float " + num(m.float) + "  |  from " + bf.src) +
+      "</div>";
+
+    var h = bars + '<div class="dbg" onclick="event.stopPropagation()">';
+
+    h += '<div class="dbg-row"><span class="dbg-h">Board</span>' +
+      cell("State", b.raw.state || "blank") +
+      cell("Float", num(m.float), b.raw.float) +
+      cell("Planned start", d(b.plannedStart), b.raw.plannedStart) +
+      cell("Planned finish", d(b.plannedFinish), b.raw.plannedFinish) +
+      cell("Critical CO", d(b.critCO), b.raw.critCO) +
+      cell("Site", d(b.site), b.raw.site) +
+      cell("Lead", num(b.leadBoard)) +
+      cell("Actual Finish (mirror)", b.raw.actualFinish || "blank") +
+      cell("Projected Finish Summary", b.raw.projectedSummary || "blank") +
+      cell("Board finish used", d(bf.date)) +
+      "</div>";
+
+    h += '<div class="dbg-row"><span class="dbg-h">Bar</span>' +
+      cell("Plan start", d(res.planStart)) +
+      cell("Planned finish", d(res.plannedFinish)) +
+      cell("Critical CO", d(crit)) +
+      cell("Projected finish (grey)", d(proj)) +
+      cell("Approval days left", num(a.remainingApprovalDays)) +
+      cell("Grey end → Critical CO", gapWd === null ? "n/a" : gapWd + " wd / " + gapCal + " cal") +
+      cell("Today → Critical CO", critTodayWd === null ? "n/a" : critTodayWd + " wd / " + critTodayCal + " cal") +
+      "</div>";
+
+    h += '<div class="dbg-row"><span class="dbg-h">Checks</span>';
+    if (!flags.length) h += '<span class="dbg-ok">Board and bar agree</span>';
+    flags.forEach(function (f) { h += '<span class="dbg-flag">' + esc(f) + "</span>"; });
+    notes.forEach(function (n) { h += '<span class="dbg-info">' + esc(n) + "</span>"; });
+    h += "</div></div>";
+
+    res.tl.debugHtml = h;
+    return res;
+  };
+
+  var _prevRender = renderTimeline;
+  renderTimeline = function (tl, hideFloatPill) {
+    var html = _prevRender(tl, hideFloatPill);
+    if (!tl.debugHtml) return html;
+    var i = html.lastIndexOf("</div>");
+    return i < 0 ? html + tl.debugHtml : html.slice(0, i) + tl.debugHtml + html.slice(i);
+  };
+})();
     </script>
   </body>
 </html>
