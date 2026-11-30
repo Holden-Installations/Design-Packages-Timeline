@@ -7095,7 +7095,9 @@
           !boardProjected &&
           (p.tsItems || []).length + (p.dwItems || []).length +
             (p.calcItems || []).length + (p.smpItems || []).length === 0;
-        if (noDesignPackage && !coPlaced) {
+        // CHANGE 7 reverted (Change 10): Float for no-design packages now counts from
+        // today, so the grey bar stays at today ("Call-off outstanding"), as in the tool.
+        if (false && noDesignPackage && !coPlaced) {
           (p.coItems || []).forEach(function (it) {
             if (!it.issued && it.planned && (!coDueDate || it.planned > coDueDate)) {
               coDueDate = it.planned;
