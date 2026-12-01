@@ -13580,7 +13580,9 @@ function mRenderProjectOptions() {
     '<option value="">All projects</option>' +
     list.map(function (n) { return '<option value="' + attr(n) + '">' + esc(n) + "</option>"; }).join("");
   sel.value = mState.projectFilter;
-  sel.style.display = list.length > 1 ? "" : "none";
+  // CHANGE 12: always show the project filter ("All projects" + each project),
+  // even when the board currently has a single project.
+  sel.style.display = list.length >= 1 ? "" : "none";
 }
 
 async function mRender() {
