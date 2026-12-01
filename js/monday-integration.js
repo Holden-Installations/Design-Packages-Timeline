@@ -5,116 +5,15 @@
 // sheet over the whole page (blank screen).
 var monday = window.mondaySdk({ withoutScrollHelper: true });
 
-// --- Error monitoring (n8n webhook -> monday "Error Handling" board) ---
-var ERROR_WEBHOOK_URL = "https://holdenworkflows.app.n8n.cloud/webhook/custom_app_error_handling";
-var ERROR_WEBHOOK_SECRET = "custom_error_handling";
-var ERROR_APP_NAME = "Design Packages Timeline";
-var errorReportContext = { accountId: null, boardId: null };
-var recentlyReported = {}; // simple client-side throttle: message -> last-sent timestamp
-var REPORT_THROTTLE_MS = 60000; // don't report the exact same message more than once/min
-
-monday.listen("context", function (res) {
-  if (res && res.data) {
-    errorReportContext.accountId = res.data.account && res.data.account.id;
-    errorReportContext.boardId = res.data.boardId;
-  }
-});
-
-function reportError(message, stack) {
-  try {
-    if (!ERROR_WEBHOOK_URL || ERROR_WEBHOOK_URL.indexOf("REPLACE_WITH") === 0) return;
-    var key = String(message).slice(0, 200);
-    var now = Date.now();
-    if (recentlyReported[key] && now - recentlyReported[key] < REPORT_THROTTLE_MS) return;
-    recentlyReported[key] = now;
-
-    fetch(ERROR_WEBHOOK_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Webhook-Secret": ERROR_WEBHOOK_SECRET,
-      },
-      body: JSON.stringify({
-        app: ERROR_APP_NAME,
-        message: String(message).slice(0, 500),
-        stack: stack ? String(stack).slice(0, 5000) : "",
-        accountId: errorReportContext.accountId,
-        boardId: errorReportContext.boardId,
-        url: window.location.href,
-        timestamp: new Date().toISOString(),
-      }),
-    }).catch(function () {
-      /* never let error reporting itself throw or block the UI */
-    });
-  } catch (e) {
-    /* swallow — reporting must never break the app */
-  }
-}
-
-// --- Catch ALL console errors, from anywhere ---
-// Overrides console.error itself so every call to it — anywhere in this
-// app's own code, AND inside third-party code we didn't write (e.g. the
-// bundled monday SDK above has its own internal console.error calls) —
-// gets reported automatically, with no need to find and wire each call
-// site individually. The original console.error still runs first, so
-// devtools output is completely unchanged; this only adds reporting.
-//
-// monday's own platform script (loaded into every custom-view iframe for
-// its own telemetry) reassigns console.error AFTER this script runs,
-// which would silently overwrite a simple one-time override. Using a
-// property accessor instead of a plain assignment means any later
-// reassignment (console.error = something) is caught by our setter and
-// wrapped, rather than replacing our hook outright — so both monday's
-// tracking and ours keep working no matter what assigns to it, or when.
-(function () {
-  var currentOriginal = console.error.bind(console);
-
-  function buildWrapped() {
-    return function () {
-      currentOriginal.apply(console, arguments);
-      try {
-        var parts = Array.prototype.slice.call(arguments).map(function (a) {
-          if (a instanceof Error) return a.message + (a.stack ? "\n" + a.stack : "");
-          if (typeof a === "object") {
-            try {
-              return JSON.stringify(a);
-            } catch (e) {
-              return String(a);
-            }
-          }
-          return String(a);
-        });
-        reportError(parts.join(" "));
-      } catch (e) {
-        /* never let the reporting layer break console.error itself */
-      }
-    };
-  }
-
-  var wrapped = buildWrapped();
-
-  try {
-    Object.defineProperty(console, "error", {
-      configurable: true,
-      get: function () {
-        return wrapped;
-      },
-      set: function (fn) {
-        // Something else (e.g. monday's platform script) is trying to
-        // replace console.error. Adopt it as the new "original" to call
-        // first, then keep reporting on top of it, instead of losing our
-        // hook to the reassignment.
-        currentOriginal = fn;
-        wrapped = buildWrapped();
-      },
-    });
-  } catch (e) {
-    // Fallback for the rare case console.error's descriptor can't be
-    // redefined (e.g. already locked down by something else) — at least
-    // install a plain override so this environment still gets coverage.
-    console.error = wrapped;
-  }
-})();
+// Error monitoring lives in js/monitoring.js (loaded first in index.html).
+// If that file ever fails to load, these do-nothing stand-ins keep the report working.
+var AM = window.AppMonitoring || {
+  attach: function () {},
+  reportApiFailure: function (e) { return e; },
+  reportLoadFailure: function () {},
+  report: function () {},
+};
+AM.attach(monday);
 
 // =====================================================================
 // monday.com ADAPTER
@@ -135,6 +34,9 @@ function mondayApi(query, variables) {
   return monday
     .api(query, { apiVersion: API_VERSION, variables: variables })
     .then(function (res) {
+      if (res && (res.error_code || res.error_message)) {
+        throw new Error((res.error_code ? res.error_code + ": " : "") + (res.error_message || ""));
+      }
       if (res && res.errors && res.errors.length) {
         throw new Error(res.errors.map(function (e) { return e.message; }).join("; "));
       }
@@ -317,6 +219,7 @@ async function mApiRetry(query, variables) {
         await new Promise(function (r) { setTimeout(r, (Number(wait) || 2) * 1000); });
         continue;
       }
+      AM.reportApiFailure(e); // report once, after any retries are used up
       throw e;
     }
   }
@@ -1070,11 +973,16 @@ async function loadFromMonday() {
     mProgress(0.01);
     var ctx = await monday.get("context");
     var boardId = ctx && ctx.data && (ctx.data.boardId || (ctx.data.boardIds || [])[0]);
-    if (!boardId) throw new Error("This view needs to be added to a board (no board id in context).");
+    if (!boardId) {
+      var setupErr = new Error("This view needs to be added to a board (no board id in context).");
+      setupErr.reported = true; // a setup message for whoever adds the view, not an app fault: don't alert
+      throw setupErr;
+    }
     mState.raw = await mFetch(String(boardId));
     await mRender();
   } catch (err) {
     console.error(err);
+    AM.reportLoadFailure(err, "Couldn't load report");
     mShowError(err && err.message ? err.message : String(err), (err && err.stack) || String(err));
   } finally {
     mLoading = false;
