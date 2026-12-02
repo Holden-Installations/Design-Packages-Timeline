@@ -88,22 +88,140 @@
         }
         return null;
       }
+      // PERF: toLocaleDateString(locale, options) builds a new Intl formatter on
+      // every call, which made fmt() the single most expensive function in the
+      // report. A reused Intl.DateTimeFormat gives identical text.
+      var FMT_SHORT = new Intl.DateTimeFormat("en-GB", {
+        day: "2-digit",
+        month: "short",
+      });
+      var FMT_FULL = new Intl.DateTimeFormat("en-GB", {
+        day: "2-digit",
+        month: "2-digit",
+        year: "numeric",
+      });
       function fmt(d) {
-        return d
-          ? d.toLocaleDateString("en-GB", { day: "2-digit", month: "short" })
-          : null;
+        return d ? FMT_SHORT.format(d) : null;
       }
       function fmtFull(d) {
-        return d
-          ? d.toLocaleDateString("en-GB", {
-              day: "2-digit",
-              month: "2-digit",
-              year: "numeric",
-            })
-          : "—";
+        return d ? FMT_FULL.format(d) : "—";
+      }
+
+      // PERF: working-day maths without walking the calendar one day at a time.
+      // Results are identical to the original loops (kept below as
+      // wdaysSlow / addWdaysSlow and used for any unusual input).
+      var DAY_MS = 86400000;
+      var holidayIndexCache = { version: -1, days: [] };
+      var holidayVersion = 0;
+      (function () {
+        var add = HOLIDAY_KEYS.add.bind(HOLIDAY_KEYS);
+        var clear = HOLIDAY_KEYS.clear.bind(HOLIDAY_KEYS);
+        var del = HOLIDAY_KEYS.delete.bind(HOLIDAY_KEYS);
+        HOLIDAY_KEYS.add = function (v) { holidayVersion++; return add(v); };
+        HOLIDAY_KEYS.clear = function () { holidayVersion++; return clear(); };
+        HOLIDAY_KEYS.delete = function (v) { holidayVersion++; return del(v); };
+      })();
+
+      // Local calendar date -> whole-day number (timezone/DST independent).
+      function dayNumber(d) {
+        return Math.round(
+          Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / DAY_MS,
+        );
+      }
+      function dateFromDayNumber(n) {
+        var u = new Date(n * DAY_MS);
+        return new Date(u.getUTCFullYear(), u.getUTCMonth(), u.getUTCDate());
+      }
+      function isWeekdayNumber(n) {
+        var dow = (((n + 4) % 7) + 7) % 7; // day 0 (1 Jan 1970) was a Thursday
+        return dow !== 0 && dow !== 6;
+      }
+      // Weekdays in day numbers (from, to], from <= to.
+      function weekdaysBetween(from, to) {
+        var span = to - from;
+        var count = Math.floor(span / 7) * 5;
+        for (var n = from + Math.floor(span / 7) * 7 + 1; n <= to; n++) {
+          if (isWeekdayNumber(n)) count++;
+        }
+        return count;
+      }
+      // Sorted day numbers of holidays that fall on weekdays.
+      function weekdayHolidays() {
+        if (holidayIndexCache.version !== holidayVersion) {
+          var list = [];
+          HOLIDAY_KEYS.forEach(function (key) {
+            var p = String(key).split("-");
+            if (p.length !== 3) return;
+            var n = Math.round(Date.UTC(+p[0], +p[1] - 1, +p[2]) / DAY_MS);
+            if (isFinite(n) && isWeekdayNumber(n)) list.push(n);
+          });
+          list.sort(function (x, y) { return x - y; });
+          holidayIndexCache = { version: holidayVersion, days: list };
+        }
+        return holidayIndexCache.days;
+      }
+      function holidaysBetween(from, to) {
+        var list = weekdayHolidays();
+        var c = 0;
+        for (var i = 0; i < list.length; i++) {
+          if (list[i] > from && list[i] <= to) c++;
+        }
+        return c;
       }
 
       function wdays(a, b) {
+        if (!a || !b) return null;
+        var s = new Date(a);
+        var e = new Date(b);
+        if (!isFinite(s.getTime()) || !isFinite(e.getTime())) {
+          return wdaysSlow(a, b);
+        }
+        var sn = dayNumber(s);
+        var en = dayNumber(e);
+        if (sn === en) return 0;
+        if (sn < en) {
+          return weekdaysBetween(sn, en) - holidaysBetween(sn, en);
+        }
+        // Counting backwards covers [e, s): same as (e - 1, s - 1].
+        return -(
+          weekdaysBetween(en - 1, sn - 1) - holidaysBetween(en - 1, sn - 1)
+        );
+      }
+
+      function addWdays(d, n) {
+        if (!d || n === null || n === undefined) return null;
+        var start = new Date(d);
+        var target = Math.abs(n);
+        if (!isFinite(start.getTime()) || !isFinite(target) || target > 1e6) {
+          return addWdaysSlow(d, n);
+        }
+        start.setHours(0, 0, 0, 0);
+        var k = Math.ceil(target); // the original loop stops at the first count >= n
+        if (k <= 0) return start;
+        var dir = n >= 0 ? 1 : -1;
+        var sn = dayNumber(start);
+        // Jump whole weeks (5 weekdays each), leaving 1-5 weekdays to step.
+        var weeks = Math.floor((k - 1) / 5);
+        var cur = sn + dir * weeks * 7;
+        var left = k - weeks * 5;
+        while (left > 0) {
+          cur += dir;
+          if (isWeekdayNumber(cur)) left--;
+        }
+        // Each holiday passed on a weekday needs one more working day.
+        var extra =
+          dir > 0 ? holidaysBetween(sn, cur) : holidaysBetween(cur - 1, sn - 1);
+        if (extra > 0) {
+          var hol = weekdayHolidays();
+          while (extra > 0) {
+            cur += dir;
+            if (isWeekdayNumber(cur) && hol.indexOf(cur) < 0) extra--;
+          }
+        }
+        return dateFromDayNumber(cur);
+      }
+
+      function wdaysSlow(a, b) {
         if (!a || !b) return null;
 
         var s = new Date(a);
@@ -133,7 +251,7 @@
         return n;
       }
 
-      function addWdays(d, n) {
+      function addWdaysSlow(d, n) {
         if (!d || n === null || n === undefined) return null;
 
         var cur = new Date(d);
@@ -1733,7 +1851,29 @@
         return "";
       }
 
+      // PERF: the same deliverable list is snapshotted dozens of times per
+      // package with the same date. Snapshots are read-only, so the result is
+      // cached per (list, date). A list that changes length is recomputed.
+      var deliverableAsOfCache = new WeakMap();
+
       function deliverableItemsAsOf(items, asOfDate) {
+        if (!items || typeof items !== "object") {
+          return deliverableItemsAsOfUncached(items, asOfDate);
+        }
+        var time = asOfDate instanceof Date ? asOfDate.getTime() : String(asOfDate);
+        var byDate = deliverableAsOfCache.get(items);
+        if (!byDate) {
+          byDate = new Map();
+          deliverableAsOfCache.set(items, byDate);
+        }
+        var hit = byDate.get(time);
+        if (hit && hit.len === items.length) return hit.result;
+        var result = deliverableItemsAsOfUncached(items, asOfDate);
+        byDate.set(time, { len: items.length, result: result });
+        return result;
+      }
+
+      function deliverableItemsAsOfUncached(items, asOfDate) {
         return items.map(function (it) {
           var snapshot = Object.assign({}, it);
 
@@ -3868,10 +4008,13 @@
 
         var assessed = computeAssessedList(data, TODAY);
 
+        // PERF: the Comments tab is built (and paginated) when first opened;
+        // only its badge count is needed now.
         var overdueComments = computeOverdueCommentsList(assessed);
-        document.getElementById("overdueCommentsBody").innerHTML =
-          renderOverdueCommentsReport(data, assessed, title);
+        lazyTabState.commentsArgs = { data: data, assessed: assessed, title: title };
+        lazyTabState.commentsDirty = true;
         updateOverdueCommentsBadge(overdueComments.length);
+        resetLazyPackageDetails();
 
         var openAssessed = assessed.filter(function (a) {
           return !a.isClosed;
@@ -3950,8 +4093,74 @@
         window.__lastReportData = data;
         window.__lastReportTitle = title;
         window.__lastAssessed = assessed;
+        // PERF: the Client Report is built (and measured) when its tab opens.
+        lazyTabState.clientDirty = true;
+        ensureLazyTabRendered(activeReportTabName());
+      }
+
+      // ---- Lazy tabs ------------------------------------------------------
+      var lazyTabState = {
+        clientDirty: false,
+        commentsDirty: false,
+        commentsArgs: null,
+      };
+
+      function activeReportTabName() {
+        var names = Object.keys(REPORT_TABS);
+        for (var i = 0; i < names.length; i++) {
+          var tabEl = document.getElementById(REPORT_TABS[names[i]].tab);
+          if (tabEl && tabEl.classList.contains("active")) return names[i];
+        }
+        return "project";
+      }
+
+      function ensureClientReportRendered() {
+        if (!lazyTabState.clientDirty) return;
+        lazyTabState.clientDirty = false;
         renderClientReportPreview();
       }
+
+      function ensureCommentsReportRendered() {
+        if (!lazyTabState.commentsDirty || !lazyTabState.commentsArgs) return;
+        lazyTabState.commentsDirty = false;
+        var c = lazyTabState.commentsArgs;
+        document.getElementById("overdueCommentsBody").innerHTML =
+          renderOverdueCommentsReport(c.data, c.assessed, c.title);
+      }
+
+      function ensureLazyTabRendered(tabName) {
+        if (tabName === "client") ensureClientReportRendered();
+        if (tabName === "overdue") ensureCommentsReportRendered();
+      }
+
+      // ---- Lazy package detail cards -------------------------------------
+      // PERF: each package's expanded card (deliverables, revisions, RFIs,
+      // call-offs) is built the first time it is opened instead of up front.
+      var lazyPackageDetails = {};
+
+      function resetLazyPackageDetails() {
+        lazyPackageDetails = {};
+      }
+
+      function lazyPackageExpandHtml(id, build) {
+        lazyPackageDetails[id] = build;
+        return '<div class="pkg-expand" id="exp-' + id + '"></div>';
+      }
+
+      function ensurePackageDetailRendered(id) {
+        var build = lazyPackageDetails[id];
+        if (!build) return;
+        delete lazyPackageDetails[id];
+        var panel = document.getElementById("exp-" + id);
+        if (panel) panel.innerHTML = build();
+      }
+
+      function renderAllPackageDetails() {
+        Object.keys(lazyPackageDetails).forEach(ensurePackageDetailRendered);
+      }
+      window.__renderAllPackageDetails = renderAllPackageDetails;
+      // Printing shows every card, so build any that were never opened.
+      window.addEventListener("beforeprint", renderAllPackageDetails);
 
       function renderSection(title, cls, assessments, secId) {
         var id = "S_" + secId;
@@ -4064,9 +4273,9 @@
         h += renderTimeline(tl, true);
         h += '<div class="pkg-chev" id="pc-' + id + '">&#9660;</div></div>';
 
-        h += '<div class="pkg-expand" id="exp-' + id + '">';
-        h += renderPackageDetailGrid(a);
-        h += "</div>";
+        h += lazyPackageExpandHtml(id, function () {
+          return renderPackageDetailGrid(a);
+        });
         return h;
       }
 
@@ -4803,7 +5012,9 @@
             h2 += renderTimeline(closedTimeline);
             h2 +=
               '<div class="pkg-chev" id="pc-' + pid + '">&#9660;</div></div>';
-            h2 += '<div class="pkg-expand" id="exp-' + pid + '">';
+            // PERF: outcome text + detail grid are built when the card opens.
+            var h2BeforeExpand = h2;
+            h2 = "";
 
             h2 +=
               '<div style="padding:10px 14px;font-size:11px;color:var(--text2);line-height:1.9">';
@@ -4840,9 +5051,13 @@
             }
             h2 += "</div>";
 
-            h2 += renderPackageDetailGrid(o.assessment);
-
-            h2 += "</div>";
+            var outcomeHtml = h2;
+            var closedAssessment = o.assessment;
+            h2 =
+              h2BeforeExpand +
+              lazyPackageExpandHtml(pid, function () {
+                return outcomeHtml + renderPackageDetailGrid(closedAssessment);
+              });
           });
         }
         h2 += "</div></div>";
@@ -4978,7 +5193,28 @@
         return h;
       }
 
+      // PERF: the action list was built four times per render (actions,
+      // overdue comments x2, upcoming comments). Cache it per assessed list.
+      var actionTasksCache = new WeakMap();
+
       function collectActionTasks(assessed) {
+        var key = TODAY.getTime();
+        var hit = assessed && actionTasksCache.get(assessed);
+        if (hit && hit.today === key && hit.len === assessed.length) {
+          return hit.tasks;
+        }
+        var tasks = collectActionTasksUncached(assessed);
+        if (assessed) {
+          actionTasksCache.set(assessed, {
+            today: key,
+            len: assessed.length,
+            tasks: tasks,
+          });
+        }
+        return tasks;
+      }
+
+      function collectActionTasksUncached(assessed) {
         var toIssue = [],
           toAddress = [],
           toChase = [];
@@ -7425,6 +7661,75 @@
       // ============================================================
       // 17. PDF EXPORT
       // ============================================================
+      // PERF: html2canvas + jsPDF are only needed for PDF export, so they are
+      // fetched on the first Download PDF click instead of at startup.
+      var PDF_LIBS = [
+        {
+          src: "https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js",
+          ready: function () {
+            return typeof window.html2canvas === "function";
+          },
+        },
+        {
+          src: "https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js",
+          ready: function () {
+            return !!(window.jspdf && typeof window.jspdf.jsPDF === "function");
+          },
+        },
+      ];
+      var pdfLibsPromise = null;
+
+      function loadScriptOnce(src) {
+        return new Promise(function (resolve) {
+          var existing = document.querySelector('script[src="' + src + '"]');
+          if (existing && existing.getAttribute("data-loaded") === "1") {
+            return resolve();
+          }
+          var s = existing || document.createElement("script");
+          s.addEventListener("load", function () {
+            s.setAttribute("data-loaded", "1");
+            resolve();
+          });
+          // On failure resolve anyway: the checks below show the same
+          // "did not load" message as before.
+          s.addEventListener("error", function () {
+            resolve();
+          });
+          if (!existing) {
+            s.src = src;
+            s.async = true;
+            document.head.appendChild(s);
+          }
+        });
+      }
+
+      function ensurePdfLibs() {
+        if (
+          PDF_LIBS.every(function (lib) {
+            return lib.ready();
+          })
+        ) {
+          return Promise.resolve();
+        }
+        if (!pdfLibsPromise) {
+          pdfLibsPromise = Promise.all(
+            PDF_LIBS.map(function (lib) {
+              return lib.ready() ? null : loadScriptOnce(lib.src);
+            }),
+          ).then(function () {
+            // Allow a retry on the next click if a library failed to load.
+            if (
+              !PDF_LIBS.every(function (lib) {
+                return lib.ready();
+              })
+            ) {
+              pdfLibsPromise = null;
+            }
+          });
+        }
+        return pdfLibsPromise;
+      }
+
       async function exportRenderedReportPdf(config) {
         var button = config.button;
         var pages = config.pages;
@@ -7432,6 +7737,20 @@
         if (!pages.length) {
           alert(config.noPagesMessage);
           return;
+        }
+
+        var labelBeforeLoad = button ? button.textContent : "";
+        if (button) {
+          button.disabled = true;
+          button.textContent = "Preparing PDF...";
+        }
+        try {
+          await ensurePdfLibs();
+        } finally {
+          if (button) {
+            button.disabled = false;
+            button.textContent = labelBeforeLoad;
+          }
         }
 
         if (typeof window.html2canvas !== "function") {
@@ -7584,6 +7903,8 @@
           return;
         }
 
+        ensureCommentsReportRendered();
+
         var pages = Array.from(
           document.querySelectorAll("#overdueCommentsBody .cli-preview-page"),
         );
@@ -7652,6 +7973,7 @@
           panelEl.classList.toggle("active", active);
         });
 
+        ensureLazyTabRendered(tabName);
         positionReportTabIndicator(skipIndicatorTransition);
       }
 
@@ -8452,6 +8774,7 @@
                 var o = b.classList.contains("open");
 
                 if (!o) {
+                  ensurePackageDetailRendered(id);
                   closeSiblingPackages(el, id);
                 }
 

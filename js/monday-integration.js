@@ -314,38 +314,26 @@ async function mFetch(boardId) {
   mState.linkedColIds = Object.keys(linkedColIds);
   mProgress(0.1);
 
-  var colIds = Object.values(mState.pkgCol).filter(Boolean);
+  // PERF: "Actual Finish" is only shown by the debug line, so skip it otherwise.
+  var colIds = Object.keys(mState.pkgCol)
+    .filter(function (k) { return DEBUG_LINES || k !== "boardActualFinish"; })
+    .map(function (k) { return mState.pkgCol[k]; })
+    .filter(Boolean);
   var subColIds = Object.values(mState.subCol).filter(Boolean);
-  var fragPkg =
-    "id type text ... on MirrorValue { display_value } ... on FormulaValue { display_value } " +
-    "... on StatusValue { label } ... on BoardRelationValue { linked_item_ids display_value }";
-  var fragSub =
-    "id type text ... on MirrorValue { display_value } ... on StatusValue { label } " +
-    "... on BoardRelationValue { linked_item_ids display_value }";
+  var q = mItemsQueryParts(colIds, subColIds);
 
-  var items = [], cursor = null, page = 0, limit = 100;
-  do {
-    var q =
-      "query ($boardId: ID!, $colIds: [String!], $subColIds: [String!]" + (cursor ? ", $cursor: String!" : "") + ") {" +
-      " boards(ids: [$boardId]) { items_page(limit: " + limit + (cursor ? ", cursor: $cursor" : "") + ") { cursor items {" +
-      " id name column_values(ids: $colIds) { " + fragPkg + " }" +
-      " subitems { id name column_values(ids: $subColIds) { " + fragSub + " } } } } } }";
-    var vars = { boardId: boardId, colIds: colIds, subColIds: subColIds };
-    if (cursor) vars.cursor = cursor;
-    var res;
+  var items;
+  if (M_FETCH_MODE === "parallel") {
     try {
-      res = await mApiRetry(q, vars);
+      items = await mFetchItemsParallel(boardId, q);
     } catch (e) {
-      // Very large pages can exceed the per-query complexity limit.
-      if (limit > 25 && /complexity/i.test(String(e && e.message))) { limit = Math.floor(limit / 2); continue; }
-      throw e;
+      // Any problem with the faster path: fall back to the original one.
+      console.warn("Parallel package fetch failed, using sequential fetch:", e);
+      items = await mFetchItemsSequential(boardId, q);
     }
-    page++;
-    var ip = res.data.boards[0].items_page;
-    items = items.concat(ip.items);
-    cursor = ip.cursor;
-    mProgress(0.1 + Math.min(0.25, page * 0.08));
-  } while (cursor && page < 60);
+  } else {
+    items = await mFetchItemsSequential(boardId, q);
+  }
   mProgress(0.35);
 
   var ids = {};
@@ -366,6 +354,117 @@ async function mFetch(boardId) {
   var linked = await mFetchLinked(Object.keys(ids));
   mProgress(1);
   return { items: items, linked: linked };
+}
+
+// ---- Package items ---------------------------------------------------
+// PERF: the board's packages used to come in pages of 100 (with all
+// subitems), one page after another; the first page alone took ~8s.
+// "parallel" mode lists the package ids (cheap), then fetches the packages
+// in batches of 25, several at once, and puts them back in board order.
+// "sequential" is the original method and is used automatically if the
+// parallel path fails. Switch here to go back to the original.
+var M_FETCH_MODE = "parallel";
+var M_ITEM_BATCH = 25;
+var M_ITEM_PARALLEL = 4;
+
+function mItemsQueryParts(colIds, subColIds) {
+  var fragPkg =
+    "id type text ... on MirrorValue { display_value } ... on FormulaValue { display_value } " +
+    "... on StatusValue { label } ... on BoardRelationValue { linked_item_ids display_value }";
+  var fragSub =
+    "id type text ... on MirrorValue { display_value } ... on StatusValue { label } " +
+    "... on BoardRelationValue { linked_item_ids display_value }";
+  return {
+    colIds: colIds,
+    subColIds: subColIds,
+    itemFields:
+      " id name column_values(ids: $colIds) { " + fragPkg + " }" +
+      " subitems { id name column_values(ids: $subColIds) { " + fragSub + " } }",
+  };
+}
+
+// Original method: pages of 100, one after another.
+async function mFetchItemsSequential(boardId, q) {
+  var items = [], cursor = null, page = 0, limit = 100;
+  do {
+    var query =
+      "query ($boardId: ID!, $colIds: [String!], $subColIds: [String!]" + (cursor ? ", $cursor: String!" : "") + ") {" +
+      " boards(ids: [$boardId]) { items_page(limit: " + limit + (cursor ? ", cursor: $cursor" : "") + ") { cursor items {" +
+      q.itemFields + " } } } }";
+    var vars = { boardId: boardId, colIds: q.colIds, subColIds: q.subColIds };
+    if (cursor) vars.cursor = cursor;
+    var res;
+    try {
+      res = await mApiRetry(query, vars);
+    } catch (e) {
+      // Very large pages can exceed the per-query complexity limit.
+      if (limit > 25 && /complexity/i.test(String(e && e.message))) { limit = Math.floor(limit / 2); continue; }
+      throw e;
+    }
+    page++;
+    var ip = res.data.boards[0].items_page;
+    items = items.concat(ip.items);
+    cursor = ip.cursor;
+    mProgress(0.1 + Math.min(0.25, page * 0.08));
+  } while (cursor && page < 60);
+  return items;
+}
+
+// Faster method: ids first, then batches in parallel.
+async function mFetchItemsParallel(boardId, q) {
+  // 1. Every package id on the board, in board order (ids only: cheap).
+  var ids = [], cursor = null, page = 0;
+  do {
+    var res = cursor
+      ? await mApiRetry(
+          "query ($cursor: String!) { next_items_page(limit: 500, cursor: $cursor) { cursor items { id } } }",
+          { cursor: cursor })
+      : await mApiRetry(
+          "query ($boardId: ID!) { boards(ids: [$boardId]) { items_page(limit: 500) { cursor items { id } } } }",
+          { boardId: boardId });
+    var ip = cursor ? res.data.next_items_page : res.data.boards[0].items_page;
+    ip.items.forEach(function (it) { ids.push(String(it.id)); });
+    cursor = ip.cursor;
+    page++;
+  } while (cursor && page < 200);
+  mProgress(0.13);
+  if (!ids.length) return [];
+
+  // 2. Full package data in batches, several requests at once.
+  var query =
+    "query ($ids: [ID!], $colIds: [String!], $subColIds: [String!]) { items(ids: $ids, limit: " +
+    M_ITEM_BATCH + ") {" + q.itemFields + " } }";
+  var batches = [];
+  for (var i = 0; i < ids.length; i += M_ITEM_BATCH) batches.push(ids.slice(i, i + M_ITEM_BATCH));
+  var byId = {}, done = 0;
+  async function fetchBatch(batch) {
+    try {
+      var r = await mApiRetry(query, { ids: batch, colIds: q.colIds, subColIds: q.subColIds });
+      (r.data.items || []).forEach(function (it) { byId[String(it.id)] = it; });
+    } catch (e) {
+      // Too complex for one request: split the batch in two.
+      if (batch.length > 1 && /complexity/i.test(String(e && e.message))) {
+        var half = Math.ceil(batch.length / 2);
+        await fetchBatch(batch.slice(0, half));
+        await fetchBatch(batch.slice(half));
+        return;
+      }
+      throw e;
+    }
+  }
+  await mPool(
+    batches.map(function (batch) {
+      return async function () {
+        await fetchBatch(batch);
+        done++;
+        mProgress(0.13 + 0.22 * (done / batches.length));
+      };
+    }),
+    M_ITEM_PARALLEL,
+  );
+
+  // 3. Back in board order (items deleted mid-load are skipped).
+  return ids.map(function (id) { return byId[id]; }).filter(Boolean);
 }
 
 // Linked items across boards, fetched in parallel batches. For revision
@@ -1184,4 +1283,23 @@ var DEBUG_LINES = false;
     return i < 0 ? html + tl.debugHtml : html.slice(0, i) + tl.debugHtml + html.slice(i);
   };
 })();
-    
+
+// =====================================================================
+// PERF: each package's timeline was computed three times per render
+// (project row, client Gantt scale, client Gantt row). Cache it per
+// assessment for the current day. Defined last so it wraps every override
+// above, including the debug one.
+// =====================================================================
+(function () {
+  var uncached = computePackageTimeline;
+  var cache = new WeakMap();
+  computePackageTimeline = function (a) {
+    if (!a || typeof a !== "object") return uncached(a);
+    var key = TODAY.getTime();
+    var hit = cache.get(a);
+    if (hit && hit.today === key) return hit.res;
+    var res = uncached(a);
+    cache.set(a, { today: key, res: res });
+    return res;
+  };
+})();

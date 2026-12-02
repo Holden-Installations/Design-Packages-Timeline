@@ -2,7 +2,7 @@
       /* ============================================================
          01. TOKENS & BASE
          ============================================================ */
-      @import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap");
+      /* PERF: the Inter font is now linked from index.html (was @import here). */
       * {
         box-sizing: border-box;
         margin: 0;
