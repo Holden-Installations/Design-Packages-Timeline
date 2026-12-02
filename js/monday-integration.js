@@ -174,7 +174,9 @@ function mStore(cat) {
 
 // ---- loading bar / error card ----------------------------------------
 var mProgressValue = 0;
+var mBackgroundLoad = false; // true while refreshing behind a visible report
 function mProgress(fraction) {
+  if (mBackgroundLoad) return;
   var v = Math.max(mProgressValue, Math.min(1, fraction));
   mProgressValue = v;
   var bar = document.getElementById("mLoad");
@@ -503,18 +505,68 @@ function mLinkedChunkFetcher(out) {
     });
     return { id: it.id, name: it.name, f: f };
   }
+  // TEST OPTION (M_LINKED_DEDUPE): ask for each linked item's parent id only,
+  // then fetch each parent's revision list ONCE, however many linked
+  // revisions share it. Gives the same records as the nested query above.
+  var dedupe = M_LINKED_DEDUPE;
+  var qLight =
+    "query ($ids: [ID!]" + (useIds ? ", $cols: [String!]" : "") + ") { items(ids: $ids, limit: " + CHUNK + ") {" +
+    " id name board { id } column_values" + colArg + " { " + cvFrag + " } parent_item { id } } }";
+  var qParents =
+    "query ($ids: [ID!]" + (useIds ? ", $cols: [String!]" : "") + ") { items(ids: $ids, limit: " + CHUNK + ") {" +
+    " id subitems { id name column_values" + colArg + " { " + cvFrag + " } } } }";
+  var parentSubs = {}; // parent id -> promise of its subitems (undefined if not returned)
+  function requestParents(pids) {
+    for (var i = 0; i < pids.length; i += CHUNK) {
+      (function (batch) {
+        var vars = { ids: batch };
+        if (useIds) vars.cols = mState.linkedColIds;
+        var all = mApiRetry(qParents, vars).then(function (res) {
+          var byId = {};
+          (res.data.items || []).forEach(function (p) { byId[String(p.id)] = p.subitems; });
+          return byId;
+        });
+        batch.forEach(function (pid) {
+          parentSubs[pid] = all.then(function (byId) { return byId[pid]; });
+          parentSubs[pid].catch(function () {});
+        });
+      })(pids.slice(i, i + CHUNK));
+    }
+  }
+
   return async function (chunk) {
     var vars = { ids: chunk };
     if (useIds) vars.cols = mState.linkedColIds;
-    var res = await mApiRetry(q, vars);
-    (res.data.items || []).forEach(function (it) {
+    if (!dedupe) {
+      var res = await mApiRetry(q, vars);
+      (res.data.items || []).forEach(function (it) {
+        var rec = toRec(it);
+        rec.boardId = it.board && it.board.id;
+        rec.history = it.parent_item && it.parent_item.subitems ? it.parent_item.subitems.map(toRec) : null;
+        out[it.id] = rec;
+      });
+      return;
+    }
+    var light = await mApiRetry(qLight, vars);
+    var its = light.data.items || [];
+    var need = [];
+    its.forEach(function (it) {
+      var pid = it.parent_item && it.parent_item.id != null ? String(it.parent_item.id) : null;
+      if (pid && !parentSubs[pid] && need.indexOf(pid) < 0) need.push(pid);
+    });
+    if (need.length) requestParents(need);
+    for (var k = 0; k < its.length; k++) {
+      var it = its[k];
       var rec = toRec(it);
       rec.boardId = it.board && it.board.id;
-      rec.history = it.parent_item && it.parent_item.subitems ? it.parent_item.subitems.map(toRec) : null;
+      var pid = it.parent_item && it.parent_item.id != null ? String(it.parent_item.id) : null;
+      var subs = pid ? await parentSubs[pid] : null;
+      rec.history = subs ? subs.map(toRec) : null;
       out[it.id] = rec;
-    });
+    }
   };
 }
+var M_LINKED_DEDUPE = false;
 
 // Ids of the linked items a package needs (RFIs, procurement, call-offs,
 // and its subitems' current revisions / call-offs).
@@ -1234,7 +1286,10 @@ getSummaryCounts = function (data, asOfDate) {
   return key ? mHistory[key] : null;
 };
 var _origUpdateSummaryComparison = updateSummaryComparison;
+var mShowingCached = false; // report currently drawn from the saved copy
+var mLastCounts = null;
 updateSummaryComparison = function (current, previous) {
+  mLastCounts = current;
   if (!previous) {
     ["sT1", "sT2", "sT3", "sT4"].forEach(function (id) {
       var el = document.getElementById(id);
@@ -1259,6 +1314,7 @@ async function mLoadHistory() {
   } catch (e) { /* storage unavailable — trend stays hidden */ }
 }
 function mSaveSnapshot(counts) {
+  if (mShowingCached) return; // trend history is only ever saved from fresh data
   try {
     var key = TODAY.getFullYear() + "-" + String(TODAY.getMonth() + 1).padStart(2, "0") + "-" + String(TODAY.getDate()).padStart(2, "0");
     mHistory[key] = counts;
@@ -1326,15 +1382,142 @@ async function mRender() {
   }
 }
 
+// =====================================================================
+// SAVED COPY (instant display)
+// The last successful load is kept in this browser (IndexedDB). On opening,
+// the report is drawn from it straight away with an "Updating…" note, while
+// fresh data loads from monday. The final view always comes from monday:
+//  - fresh data identical  -> note disappears
+//  - fresh data different  -> report redraws (or, if the user is already
+//                             working in it, a button offers the update)
+//  - fresh load fails      -> red note says the data is from the saved copy
+// Set M_USE_SAVED_COPY = false to switch this off.
+// =====================================================================
+var M_USE_SAVED_COPY = true;
+var M_CACHE_VERSION = 1; // bump if the shape of the fetched data changes
+var M_CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+var M_CACHE_DB = "holden-design-packages-report";
+
+function mIdbOpen() {
+  return new Promise(function (resolve, reject) {
+    if (!window.indexedDB) return reject(new Error("IndexedDB unavailable"));
+    var req = indexedDB.open(M_CACHE_DB, 1);
+    req.onupgradeneeded = function () { req.result.createObjectStore("boards"); };
+    req.onsuccess = function () { resolve(req.result); };
+    req.onerror = function () { reject(req.error); };
+    req.onblocked = function () { reject(new Error("IndexedDB blocked")); };
+  });
+}
+function mWithTimeout(promise, ms) {
+  return Promise.race([promise, new Promise(function (r) { setTimeout(function () { r(null); }, ms); })]);
+}
+async function mCacheRead(boardId) {
+  try {
+    var rec = await mWithTimeout((async function () {
+      var db = await mIdbOpen();
+      try {
+        return await new Promise(function (resolve, reject) {
+          var r = db.transaction("boards", "readonly").objectStore("boards").get(String(boardId));
+          r.onsuccess = function () { resolve(r.result || null); };
+          r.onerror = function () { reject(r.error); };
+        });
+      } finally { db.close(); }
+    })(), 1500);
+    if (!rec || rec.v !== M_CACHE_VERSION || !rec.raw || !rec.raw.items) return null;
+    if (!(Date.now() - rec.savedAt < M_CACHE_MAX_AGE_MS)) return null;
+    return rec;
+  } catch (e) {
+    return null; // no saved copy: normal load
+  }
+}
+async function mCacheWrite(boardId, raw) {
+  try {
+    var db = await mIdbOpen();
+    try {
+      await new Promise(function (resolve, reject) {
+        var tx = db.transaction("boards", "readwrite");
+        tx.objectStore("boards").put({
+          v: M_CACHE_VERSION, savedAt: Date.now(), raw: raw,
+          pkgCol: mState.pkgCol, subCol: mState.subCol,
+          linkedColIds: mState.linkedColIds, boardName: mState.boardName,
+        }, String(boardId));
+        tx.oncomplete = resolve;
+        tx.onerror = function () { reject(tx.error); };
+        tx.onabort = function () { reject(tx.error); };
+      });
+    } finally { db.close(); }
+  } catch (e) {
+    console.warn("Couldn't save the report copy in this browser (instant display skipped next time):", e);
+  }
+}
+function mStableJson(o) {
+  return JSON.stringify(o, function (k, v) {
+    return v && typeof v === "object" && !Array.isArray(v)
+      ? Object.keys(v).sort().reduce(function (a, k2) { a[k2] = v[k2]; return a; }, {})
+      : v;
+  });
+}
+
+// Small note under the header.
+var mFmtSaved = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+function mBanner(kind, savedAt, onClick) {
+  var el = document.getElementById("mUpdateBanner");
+  if (!kind) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "mUpdateBanner";
+    el.setAttribute("role", "status");
+    el.className = "m-update-banner no-pdf";
+    document.body.appendChild(el);
+  }
+  var when = savedAt ? mFmtSaved.format(new Date(savedAt)) : "";
+  el.setAttribute("data-kind", kind);
+  if (kind === "updating") {
+    el.innerHTML = '<span class="m-update-spin"></span>Updating from monday… showing data from ' + esc(when);
+  } else if (kind === "ready") {
+    el.innerHTML = 'Newer data has loaded. <button type="button">Update view</button>';
+  } else if (kind === "failed") {
+    el.innerHTML = "Couldn’t load the latest data from monday. You are looking at saved data from " + esc(when) +
+      '. <button type="button">Try again</button>';
+  }
+  var btn = el.querySelector("button");
+  if (btn && onClick) btn.addEventListener("click", onClick);
+}
+
+// Has the user started working in the report since it was drawn?
+var mUserBusy = false;
+function mWatchUserActivity() {
+  mUserBusy = false;
+  ["pointerdown", "keydown", "wheel", "touchstart"].forEach(function (ev) {
+    document.addEventListener(ev, function (e) {
+      if (e.target && e.target.closest && e.target.closest("#mUpdateBanner")) return;
+      mUserBusy = true;
+    }, { capture: true, once: true });
+  });
+}
+
+var mPendingRaw = null;
+var mLastFreshAt = null; // when the visible data last came fresh from monday
+async function mApplyFresh(raw) {
+  mLastFreshAt = Date.now();
+  mState.raw = raw;
+  mPendingRaw = null;
+  mShowingCached = false;
+  await mRender();
+  mBanner(null);
+}
+
 var mLoading = false;
-async function loadFromMonday() {
+// opts.refresh: the Refresh button (keep the current view, then always update it).
+async function loadFromMonday(opts) {
   if (mLoading) return;
   mLoading = true;
+  var refresh = !!(opts && opts.refresh && mState.raw);
+  var cached = null;
+  var tStart = performance.now(), callsBefore = mApiStats.calls, shownMs = null;
   try {
     TODAY = new Date();
     TODAY.setHours(0, 0, 0, 0);
-    mResetProgress();
-    mProgress(0.01);
     var ctx = await monday.get("context");
     var boardId = ctx && ctx.data && (ctx.data.boardId || (ctx.data.boardIds || [])[0]);
     if (!boardId) {
@@ -1342,32 +1525,86 @@ async function loadFromMonday() {
       setupErr.reported = true; // a setup message for whoever adds the view, not an app fault: don't alert
       throw setupErr;
     }
-    var tStart = performance.now(), callsBefore = mApiStats.calls;
-    mState.raw = await mFetch(String(boardId));
+    boardId = String(boardId);
+
+    if (!refresh && M_USE_SAVED_COPY) cached = await mCacheRead(boardId);
+    if (cached) {
+      // 1. Draw the saved copy straight away.
+      mState.raw = cached.raw;
+      mState.pkgCol = cached.pkgCol || {};
+      mState.subCol = cached.subCol || {};
+      mState.linkedColIds = cached.linkedColIds || [];
+      mState.boardName = cached.boardName || "";
+      mShowingCached = true;
+      await mRender();
+      shownMs = Math.round(performance.now() - tStart);
+      mBanner("updating", cached.savedAt);
+      mWatchUserActivity();
+    } else if (refresh) {
+      mBanner("updating", mLastFreshAt);
+      mUserBusy = true; // they asked for it: update when ready
+    } else {
+      mResetProgress();
+      mProgress(0.01);
+    }
+
+    // 2. Fresh data from monday.
+    mBackgroundLoad = !!(cached || refresh);
+    var raw = await mFetch(boardId);
+    mBackgroundLoad = false;
     var tFetched = performance.now();
-    await mRender();
-    // Timing summary in the console (DevTools, app frame) after every load.
+    mCacheWrite(boardId, raw); // no need to wait
+
+    // 3. Show it.
+    var outcome;
+    if (cached && mStableJson(raw) === mStableJson(cached.raw)) {
+      mState.raw = raw;
+      mShowingCached = false;
+      mLastFreshAt = Date.now();
+      mBanner(null);
+      if (mLastCounts) mSaveSnapshot(mLastCounts); // trend from confirmed-fresh data
+      outcome = "saved copy was up to date";
+    } else if (cached && mUserBusy) {
+      mPendingRaw = raw;
+      mShowingCached = true;
+      mBanner("ready", null, function () { mApplyFresh(mPendingRaw); });
+      outcome = "newer data ready (user was busy, offered button)";
+    } else {
+      await mApplyFresh(raw);
+      outcome = cached ? "redrawn with newer data" : "fresh load";
+    }
+
     try {
       console.info("[Load timing]", {
         mode: M_FETCH_MODE,
+        shownFromSavedCopyMs: shownMs,
         fetchMs: Math.round(tFetched - tStart),
-        drawMs: Math.round(performance.now() - tFetched),
         totalMs: Math.round(performance.now() - tStart),
         requests: mApiStats.calls - callsBefore,
-        packages: mState.raw.items.length,
-        linkedItems: Object.keys(mState.raw.linked).length,
+        packages: raw.items.length,
+        linkedItems: Object.keys(raw.linked).length,
+        outcome: outcome,
       });
     } catch (e) { /* diagnostics only */ }
   } catch (err) {
+    mBackgroundLoad = false;
     console.error(err);
     AM.reportLoadFailure(err, "Couldn't load report");
-    mShowError(err && err.message ? err.message : String(err), (err && err.stack) || String(err));
+    if (cached || refresh) {
+      // Keep the visible report, but say plainly it isn't the latest.
+      mShowingCached = true;
+      mBanner("failed", cached ? cached.savedAt : mLastFreshAt, function () { mBanner(null); loadFromMonday(); });
+    } else {
+      mShowError(err && err.message ? err.message : String(err), (err && err.stack) || String(err));
+    }
   } finally {
     mLoading = false;
   }
 }
 
-document.getElementById("refreshBtn").addEventListener("click", loadFromMonday);
+document.getElementById("refreshBtn").addEventListener("click", function () {
+  loadFromMonday({ refresh: true });
+});
 document.getElementById("projectFilter").addEventListener("change", function (e) {
   mState.projectFilter = e.target.value;
   if (mState.raw) mRender();
@@ -1591,7 +1828,8 @@ var DEBUG_LINES = false;
 // To try a method for the rest of the session:  M_FETCH_MODE = "flat"; loadFromMonday()
 // =====================================================================
 window.mCompareFetchModes = async function (modes) {
-  modes = modes || ["sequential", "parallel", "flat"];
+  modes = modes || ["sequential", "parallel", "parallel+dedupe"];
+  var keepDedupe = M_LINKED_DEDUPE, keepSaved = M_USE_SAVED_COPY;
   var ctx = await monday.get("context");
   var boardId = String(ctx.data.boardId || (ctx.data.boardIds || [])[0]);
   var keep = M_FETCH_MODE;
@@ -1607,7 +1845,8 @@ window.mCompareFetchModes = async function (modes) {
   console.warn = function () { warnings.push([].slice.call(arguments).join(" ")); warn.apply(console, arguments); };
   try {
     for (var i = 0; i < modes.length; i++) {
-      M_FETCH_MODE = modes[i];
+      M_FETCH_MODE = modes[i].split("+")[0];
+      M_LINKED_DEDUPE = /\+dedupe/.test(modes[i]);
       warnings = [];
       mResetProgress();
       var c0 = mApiStats.calls, t0 = performance.now();
@@ -1622,6 +1861,9 @@ window.mCompareFetchModes = async function (modes) {
         packages: raw.items.length,
         subitems: raw.items.reduce(function (n, it) { return n + (it.subitems || []).length; }, 0),
         linkedItems: Object.keys(raw.linked).length,
+        revisionsWithHistory: Object.keys(raw.linked).filter(function (k) { return raw.linked[k].history; }).length,
+        distinctDeliverables: Object.keys(Object.keys(raw.linked).reduce(function (a, k) {
+          var h = raw.linked[k].history; if (h) a[h.map(function (x) { return x.id; }).join(",")] = 1; return a; }, {})).length,
         sameDataAsOriginal: text === reference ? "YES" : "NO - DIFFERENT",
         fellBackToOriginal: warnings.some(function (w) { return /fetch failed/i.test(w); }) ? "yes" : "no",
       });
@@ -1630,6 +1872,8 @@ window.mCompareFetchModes = async function (modes) {
   } finally {
     console.warn = warn;
     M_FETCH_MODE = keep;
+    M_LINKED_DEDUPE = keepDedupe;
+    M_USE_SAVED_COPY = keepSaved;
   }
   console.table(rows);
   mState.raw = lastRaw;

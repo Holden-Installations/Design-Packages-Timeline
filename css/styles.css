@@ -1,5 +1,4 @@
-
-      /* ============================================================
+/* ============================================================
          01. TOKENS & BASE
          ============================================================ */
       /* PERF: the Inter font is now linked from index.html (was @import here). */
@@ -3815,4 +3814,23 @@
       /* Keep the report's background layer behind content even if anything
          injects its own body::before rule (e.g. the monday SDK). */
       body::before { z-index: -1 !important; pointer-events: none !important; }
-    
+
+/* Saved-copy note ("Updating from monday…") */
+.m-update-banner {
+  position: fixed; top: 92px; left: 50%; transform: translateX(-50%); z-index: 1100;
+  display: flex; align-items: center; gap: 8px; max-width: min(760px, 92vw);
+  padding: 7px 14px; border-radius: 999px; font: 600 12px "Inter", sans-serif;
+  background: #e9f5fc; color: #0b3a55; border: 1px solid #b8e0f5;
+  box-shadow: 0 4px 14px rgba(7, 24, 39, 0.12);
+}
+.m-update-banner[data-kind="ready"] { background: #e8f5e9; color: #1b4d1f; border-color: #c8e6c9; }
+.m-update-banner[data-kind="failed"] { background: #ffebee; color: #8f1f24; border-color: #ffcdd2; border-radius: 12px; }
+.m-update-banner button {
+  font: 700 11px "Inter", sans-serif; padding: 4px 10px; border-radius: 999px; cursor: pointer;
+  border: 1px solid currentColor; background: #fff; color: inherit;
+}
+.m-update-spin {
+  width: 12px; height: 12px; border-radius: 50%; flex: 0 0 auto;
+  border: 2px solid #b8e0f5; border-top-color: #0b3a55; animation: m-spin 0.8s linear infinite;
+}
+@keyframes m-spin { to { transform: rotate(360deg); } }
