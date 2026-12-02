@@ -29,7 +29,11 @@ AM.attach(monday);
 // =====================================================================
 var API_VERSION = "2025-04";
 
+// Request counter for the [Load timing] console summary.
+var mApiStats = { calls: 0 };
+
 function mondayApi(query, variables) {
+  mApiStats.calls++;
   return monday
     .api(query, { apiVersion: API_VERSION, variables: variables })
     .then(function (res) {
@@ -265,7 +269,7 @@ async function mFetch(boardId) {
   mProgress(0.03);
   // PERF: the package id list doesn't depend on the column lookups below,
   // so it loads at the same time.
-  var idsPromise = M_FETCH_MODE === "parallel"
+  var idsPromise = M_FETCH_MODE === "parallel" || M_FETCH_MODE === "flat"
     ? mFetchItemIds(boardId).then(
         function (ids) { return { ids: ids }; },
         function (e) { return { error: e }; })
@@ -332,7 +336,9 @@ async function mFetch(boardId) {
     try {
       var idResult = await idsPromise;
       if (idResult.error) throw idResult.error;
-      var fast = await mFetchItemsAndLinkedParallel(idResult.ids, q);
+      var fast = M_FETCH_MODE === "flat"
+        ? await mFetchFlat(idResult.ids, q)
+        : await mFetchItemsAndLinkedParallel(idResult.ids, q);
       mProgress(1);
       return fast;
     } catch (e) {
@@ -374,12 +380,14 @@ function mItemsQueryParts(colIds, subColIds) {
   var fragSub =
     "id type text ... on MirrorValue { display_value } ... on StatusValue { label } " +
     "... on BoardRelationValue { linked_item_ids display_value }";
+  var pkgOnly = " id name column_values(ids: $colIds) { " + fragPkg + " }";
+  var subOnly = " id name column_values(ids: $subColIds) { " + fragSub + " }";
   return {
     colIds: colIds,
     subColIds: subColIds,
-    itemFields:
-      " id name column_values(ids: $colIds) { " + fragPkg + " }" +
-      " subitems { id name column_values(ids: $subColIds) { " + fragSub + " } }",
+    itemFields: pkgOnly + " subitems {" + subOnly + " }",
+    pkgFieldsFlat: pkgOnly + " subitems { id }",
+    subFields: subOnly,
   };
 }
 
@@ -581,6 +589,149 @@ async function mFetchItemsAndLinkedParallel(ids, q) {
   });
   addLinked([], true);
   await Promise.all(linkedJobs);
+  return { items: items, linked: linked };
+}
+
+// ---- TEST MODE "flat" -------------------------------------------------
+// Packages are fetched WITHOUT their subitems' column values (only the
+// subitem ids). Subitems are then fetched as their own light requests and
+// put back under their package in the original order. Linked items start
+// as soon as the ids they need are known. One shared limit of
+// M_FLAT_PARALLEL requests at a time across everything.
+// Data-loss guards: every package and every subitem must come back (missing
+// ones are retried once); otherwise the whole load falls back to the
+// original method.
+var M_FLAT_PARALLEL = 4;
+var M_FLAT_SUB_BATCH = 50;
+
+async function mFetchFlat(ids, q) {
+  var run = mLimiter(M_FLAT_PARALLEL);
+  var LINK_CHUNK = 25;
+  var linked = {};
+  var fetchLinkedChunk = mLinkedChunkFetcher(linked);
+  var jobs = [];
+  function track(p) { p.catch(function () {}); jobs.push(p); return p; }
+
+  // Linked items: queued in chunks of 25 as their ids appear.
+  var seenLinked = {}, pendingLinked = [];
+  function addLinked(list, flush) {
+    list.forEach(function (id) {
+      if (!seenLinked[id]) { seenLinked[id] = true; pendingLinked.push(id); }
+    });
+    while (pendingLinked.length >= LINK_CHUNK || (flush && pendingLinked.length)) {
+      queueLinked(pendingLinked.splice(0, LINK_CHUNK));
+    }
+  }
+  function queueLinked(chunk) {
+    // Own function so each queued job keeps its own chunk.
+    track(run(function () { return fetchLinkedChunk(chunk); }));
+  }
+
+  var pkgQuery =
+    "query ($ids: [ID!], $colIds: [String!]) { items(ids: $ids, limit: " + M_ITEM_BATCH + ") {" + q.pkgFieldsFlat + " } }";
+  var subQuery =
+    "query ($ids: [ID!], $subColIds: [String!]) { items(ids: $ids, limit: " + M_FLAT_SUB_BATCH + ") {" + q.subFields + " } }";
+
+  var pkgById = {}, subById = {};
+  var pendingSubs = [];
+
+  function linkedFromPackage(it) {
+    var found = [];
+    it.column_values.forEach(function (cv) {
+      if (cv.linked_item_ids && [mState.pkgCol.rfis, mState.pkgCol.procurement, mState.pkgCol.callOffs].indexOf(cv.id) >= 0) {
+        cv.linked_item_ids.forEach(function (id) { found.push(String(id)); });
+      }
+    });
+    return found;
+  }
+  function linkedFromSubitem(s) {
+    var found = [];
+    s.column_values.forEach(function (cv) {
+      if (cv.linked_item_ids && (cv.id === mState.subCol.currentRevision || cv.id === mState.subCol.callOffs)) {
+        cv.linked_item_ids.forEach(function (id) { found.push(String(id)); });
+      }
+    });
+    return found;
+  }
+
+  function fetchSubs(chunk) {
+    return run(async function () {
+      var r = await mApiRetry(subQuery, { ids: chunk, subColIds: q.subColIds });
+      var found = [];
+      (r.data.items || []).forEach(function (s) {
+        subById[String(s.id)] = s;
+        found = found.concat(linkedFromSubitem(s));
+      });
+      addLinked(found, false);
+    });
+  }
+  function addSubs(list, flush) {
+    pendingSubs = pendingSubs.concat(list);
+    while (pendingSubs.length >= M_FLAT_SUB_BATCH || (flush && pendingSubs.length)) {
+      track(fetchSubs(pendingSubs.splice(0, M_FLAT_SUB_BATCH)));
+    }
+  }
+
+  function fetchPackages(chunk) {
+    return run(async function () {
+      var r = await mApiRetry(pkgQuery, { ids: chunk, colIds: q.colIds });
+      var subs = [], found = [];
+      (r.data.items || []).forEach(function (it) {
+        pkgById[String(it.id)] = it;
+        (it.subitems || []).forEach(function (s) { subs.push(String(s.id)); });
+        found = found.concat(linkedFromPackage(it));
+      });
+      addSubs(subs, false);
+      addLinked(found, false);
+      mProgress(0.13 + 0.37 * (Object.keys(pkgById).length / ids.length));
+    });
+  }
+
+  async function settle() {
+    // Keep waiting until no new work was queued while we waited.
+    while (true) {
+      var n = jobs.length;
+      await Promise.all(jobs);
+      if (jobs.length === n) return;
+    }
+  }
+
+  // 1. Packages (and, as they arrive, their subitems and linked items).
+  for (var i = 0; i < ids.length; i += M_ITEM_BATCH) track(fetchPackages(ids.slice(i, i + M_ITEM_BATCH)));
+  await settle();
+
+  // Guard: any package missing? Retry once.
+  var missingPkgs = ids.filter(function (id) { return !pkgById[id]; });
+  for (var m = 0; m < missingPkgs.length; m += M_ITEM_BATCH) track(fetchPackages(missingPkgs.slice(m, m + M_ITEM_BATCH)));
+  addSubs([], true);
+  await settle();
+
+  // Guard: any subitem missing? Retry once, then refuse to continue.
+  var allSubIds = [];
+  ids.forEach(function (id) {
+    var it = pkgById[id];
+    if (it) (it.subitems || []).forEach(function (s) { allSubIds.push(String(s.id)); });
+  });
+  var missingSubs = allSubIds.filter(function (id) { return !subById[id]; });
+  if (missingSubs.length) {
+    addSubs(missingSubs, true);
+    await settle();
+    missingSubs = allSubIds.filter(function (id) { return !subById[id]; });
+    if (missingSubs.length) {
+      throw new Error("Flat fetch: " + missingSubs.length + " subitem(s) not returned (e.g. " + missingSubs.slice(0, 3).join(", ") + ")");
+    }
+  }
+  addLinked([], true);
+  await settle();
+  mProgress(0.98);
+
+  // 2. Rebuild packages exactly as the nested query returns them.
+  var items = ids.map(function (id) { return pkgById[id]; }).filter(Boolean).map(function (it) {
+    var out = {};
+    Object.keys(it).forEach(function (k) { out[k] = it[k]; });
+    out.subitems = (it.subitems || []).map(function (s) { return subById[String(s.id)]; });
+    return out;
+  });
   return { items: items, linked: linked };
 }
 
@@ -1191,8 +1342,22 @@ async function loadFromMonday() {
       setupErr.reported = true; // a setup message for whoever adds the view, not an app fault: don't alert
       throw setupErr;
     }
+    var tStart = performance.now(), callsBefore = mApiStats.calls;
     mState.raw = await mFetch(String(boardId));
+    var tFetched = performance.now();
     await mRender();
+    // Timing summary in the console (DevTools, app frame) after every load.
+    try {
+      console.info("[Load timing]", {
+        mode: M_FETCH_MODE,
+        fetchMs: Math.round(tFetched - tStart),
+        drawMs: Math.round(performance.now() - tFetched),
+        totalMs: Math.round(performance.now() - tStart),
+        requests: mApiStats.calls - callsBefore,
+        packages: mState.raw.items.length,
+        linkedItems: Object.keys(mState.raw.linked).length,
+      });
+    } catch (e) { /* diagnostics only */ }
   } catch (err) {
     console.error(err);
     AM.reportLoadFailure(err, "Couldn't load report");
@@ -1417,3 +1582,57 @@ var DEBUG_LINES = false;
     return res;
   };
 })();
+
+// =====================================================================
+// DIAGNOSTICS: compare fetch methods on the live board (read-only).
+// In DevTools, pick the app frame and run:  mCompareFetchModes()
+// It loads the board with each method, checks every method returns exactly
+// the same data as the original, prints the times, then redraws the report.
+// To try a method for the rest of the session:  M_FETCH_MODE = "flat"; loadFromMonday()
+// =====================================================================
+window.mCompareFetchModes = async function (modes) {
+  modes = modes || ["sequential", "parallel", "flat"];
+  var ctx = await monday.get("context");
+  var boardId = String(ctx.data.boardId || (ctx.data.boardIds || [])[0]);
+  var keep = M_FETCH_MODE;
+  function stable(o) {
+    return JSON.stringify(o, function (k, v) {
+      return v && typeof v === "object" && !Array.isArray(v)
+        ? Object.keys(v).sort().reduce(function (a, k2) { a[k2] = v[k2]; return a; }, {})
+        : v;
+    });
+  }
+  var rows = [], reference = null, lastRaw = null;
+  var warn = console.warn, warnings = [];
+  console.warn = function () { warnings.push([].slice.call(arguments).join(" ")); warn.apply(console, arguments); };
+  try {
+    for (var i = 0; i < modes.length; i++) {
+      M_FETCH_MODE = modes[i];
+      warnings = [];
+      mResetProgress();
+      var c0 = mApiStats.calls, t0 = performance.now();
+      var raw = await mFetch(boardId);
+      var ms = Math.round(performance.now() - t0);
+      var text = stable(raw);
+      if (modes[i] === "sequential" || reference === null) reference = text;
+      rows.push({
+        method: modes[i],
+        fetchMs: ms,
+        requests: mApiStats.calls - c0,
+        packages: raw.items.length,
+        subitems: raw.items.reduce(function (n, it) { return n + (it.subitems || []).length; }, 0),
+        linkedItems: Object.keys(raw.linked).length,
+        sameDataAsOriginal: text === reference ? "YES" : "NO - DIFFERENT",
+        fellBackToOriginal: warnings.some(function (w) { return /fetch failed/i.test(w); }) ? "yes" : "no",
+      });
+      lastRaw = raw;
+    }
+  } finally {
+    console.warn = warn;
+    M_FETCH_MODE = keep;
+  }
+  console.table(rows);
+  mState.raw = lastRaw;
+  await mRender();
+  return rows;
+};
