@@ -1,4 +1,3 @@
-
 // withoutScrollHelper: the SDK's scroll helper injects a full-screen
 // body::before layer at max z-index. The report already uses body::before
 // for its background, so the helper turned that background into an opaque
@@ -264,6 +263,13 @@ var M_META_Q = "query ($ids: [ID!]) { boards(ids: $ids) { id name columns { id t
 
 async function mFetch(boardId) {
   mProgress(0.03);
+  // PERF: the package id list doesn't depend on the column lookups below,
+  // so it loads at the same time.
+  var idsPromise = M_FETCH_MODE === "parallel"
+    ? mFetchItemIds(boardId).then(
+        function (ids) { return { ids: ids }; },
+        function (e) { return { error: e }; })
+    : null;
   var meta = await mApiRetry(M_META_Q, { ids: [boardId] });
   var board = meta.data.boards[0];
   mState.boardName = board.name;
@@ -322,34 +328,28 @@ async function mFetch(boardId) {
   var subColIds = Object.values(mState.subCol).filter(Boolean);
   var q = mItemsQueryParts(colIds, subColIds);
 
-  var items;
-  if (M_FETCH_MODE === "parallel") {
+  if (idsPromise) {
     try {
-      items = await mFetchItemsParallel(boardId, q);
+      var idResult = await idsPromise;
+      if (idResult.error) throw idResult.error;
+      var fast = await mFetchItemsAndLinkedParallel(idResult.ids, q);
+      mProgress(1);
+      return fast;
     } catch (e) {
       // Any problem with the faster path: fall back to the original one.
-      console.warn("Parallel package fetch failed, using sequential fetch:", e);
-      items = await mFetchItemsSequential(boardId, q);
+      console.warn("Parallel fetch failed, using the original sequential fetch:", e);
     }
-  } else {
-    items = await mFetchItemsSequential(boardId, q);
   }
+
+  // Original method: pages of packages, then linked items.
+  var items = await mFetchItemsSequential(boardId, q);
   mProgress(0.35);
 
   var ids = {};
   items.forEach(function (it) {
-    it.column_values.forEach(function (cv) {
-      if (cv.linked_item_ids && [mState.pkgCol.rfis, mState.pkgCol.procurement, mState.pkgCol.callOffs].indexOf(cv.id) >= 0) {
-        cv.linked_item_ids.forEach(function (id) { ids[id] = true; });
-      }
-    });
-    (it.subitems || []).forEach(function (s) {
-      s.column_values.forEach(function (cv) {
-        if (cv.linked_item_ids && (cv.id === mState.subCol.currentRevision || cv.id === mState.subCol.callOffs)) {
-          cv.linked_item_ids.forEach(function (id) { ids[id] = true; });
-        }
-      });
-    });
+    var found = [];
+    mLinkedIdsOf(it, found);
+    found.forEach(function (id) { ids[id] = true; });
   });
   var linked = await mFetchLinked(Object.keys(ids));
   mProgress(1);
@@ -410,9 +410,8 @@ async function mFetchItemsSequential(boardId, q) {
   return items;
 }
 
-// Faster method: ids first, then batches in parallel.
-async function mFetchItemsParallel(boardId, q) {
-  // 1. Every package id on the board, in board order (ids only: cheap).
+// Faster method, step 1: every package id on the board, in board order.
+async function mFetchItemIds(boardId) {
   var ids = [], cursor = null, page = 0;
   do {
     var res = cursor
@@ -427,10 +426,13 @@ async function mFetchItemsParallel(boardId, q) {
     cursor = ip.cursor;
     page++;
   } while (cursor && page < 200);
-  mProgress(0.13);
-  if (!ids.length) return [];
+  return ids;
+}
 
-  // 2. Full package data in batches, several requests at once.
+// Faster method, step 2: full package data in batches, several at once,
+// returned in board order. onBatch(items) is called as each batch arrives.
+async function mFetchItemsByIds(ids, q, onBatch) {
+  if (!ids.length) return [];
   var query =
     "query ($ids: [ID!], $colIds: [String!], $subColIds: [String!]) { items(ids: $ids, limit: " +
     M_ITEM_BATCH + ") {" + q.itemFields + " } }";
@@ -440,7 +442,9 @@ async function mFetchItemsParallel(boardId, q) {
   async function fetchBatch(batch) {
     try {
       var r = await mApiRetry(query, { ids: batch, colIds: q.colIds, subColIds: q.subColIds });
-      (r.data.items || []).forEach(function (it) { byId[String(it.id)] = it; });
+      var got = r.data.items || [];
+      got.forEach(function (it) { byId[String(it.id)] = it; });
+      if (onBatch) onBatch(got);
     } catch (e) {
       // Too complex for one request: split the batch in two.
       if (batch.length > 1 && /complexity/i.test(String(e && e.message))) {
@@ -457,19 +461,129 @@ async function mFetchItemsParallel(boardId, q) {
       return async function () {
         await fetchBatch(batch);
         done++;
-        mProgress(0.13 + 0.22 * (done / batches.length));
+        mProgress(0.13 + 0.37 * (done / batches.length));
       };
     }),
     M_ITEM_PARALLEL,
   );
-
-  // 3. Back in board order (items deleted mid-load are skipped).
+  // Back in board order (items deleted mid-load are skipped).
   return ids.map(function (id) { return byId[id]; }).filter(Boolean);
 }
 
-// Linked items across boards, fetched in parallel batches. For revision
-// subitems the parent (the deliverable on the Revisions board) comes with
-// all its revision subitems, which gives the revision history.
+// Kept for reference/testing: ids, then batches (linked items fetched after).
+async function mFetchItemsParallel(boardId, q) {
+  return mFetchItemsByIds(await mFetchItemIds(boardId), q);
+}
+
+// Fetches one chunk (up to 25) of linked items into `out`.
+function mLinkedChunkFetcher(out) {
+  var CHUNK = 25;
+  var useIds = mState.linkedColIds && mState.linkedColIds.length;
+  var colArg = useIds ? "(ids: $cols)" : "";
+  var cvFrag =
+    "id type text column { title } ... on MirrorValue { display_value } ... on StatusValue { label } " +
+    "... on BoardRelationValue { display_value }";
+  var q =
+    "query ($ids: [ID!]" + (useIds ? ", $cols: [String!]" : "") + ") { items(ids: $ids, limit: " + CHUNK + ") {" +
+    " id name board { id } column_values" + colArg + " { " + cvFrag + " }" +
+    " parent_item { id subitems { id name column_values" + colArg + " { " + cvFrag + " } } } } }";
+  function toRec(it) {
+    var f = {};
+    (it.column_values || []).forEach(function (cv) {
+      var key = mNorm(cv.column && cv.column.title);
+      if (key && f[key] === undefined) f[key] = mVal(cv);
+    });
+    return { id: it.id, name: it.name, f: f };
+  }
+  return async function (chunk) {
+    var vars = { ids: chunk };
+    if (useIds) vars.cols = mState.linkedColIds;
+    var res = await mApiRetry(q, vars);
+    (res.data.items || []).forEach(function (it) {
+      var rec = toRec(it);
+      rec.boardId = it.board && it.board.id;
+      rec.history = it.parent_item && it.parent_item.subitems ? it.parent_item.subitems.map(toRec) : null;
+      out[it.id] = rec;
+    });
+  };
+}
+
+// Ids of the linked items a package needs (RFIs, procurement, call-offs,
+// and its subitems' current revisions / call-offs).
+function mLinkedIdsOf(it, into) {
+  it.column_values.forEach(function (cv) {
+    if (cv.linked_item_ids && [mState.pkgCol.rfis, mState.pkgCol.procurement, mState.pkgCol.callOffs].indexOf(cv.id) >= 0) {
+      cv.linked_item_ids.forEach(function (id) { into.push(String(id)); });
+    }
+  });
+  (it.subitems || []).forEach(function (s) {
+    s.column_values.forEach(function (cv) {
+      if (cv.linked_item_ids && (cv.id === mState.subCol.currentRevision || cv.id === mState.subCol.callOffs)) {
+        cv.linked_item_ids.forEach(function (id) { into.push(String(id)); });
+      }
+    });
+  });
+}
+
+// Runs async jobs, at most `limit` at a time, as they are added.
+function mLimiter(limit) {
+  var active = 0, queue = [];
+  function next() {
+    if (active >= limit || !queue.length) return;
+    active++;
+    var job = queue.shift();
+    Promise.resolve()
+      .then(job.fn)
+      .then(job.resolve, job.reject)
+      .then(function () { active--; next(); });
+  }
+  return function (fn) {
+    return new Promise(function (resolve, reject) {
+      queue.push({ fn: fn, resolve: resolve, reject: reject });
+      next();
+    });
+  };
+}
+
+// PERF: packages and their linked items, overlapped. As each batch of
+// packages arrives, its linked items start loading straight away instead of
+// waiting for every package. Returns the same { items, linked } as before.
+async function mFetchItemsAndLinkedParallel(ids, q) {
+  var LINK_CHUNK = 25;
+  var linked = {};
+  var fetchChunk = mLinkedChunkFetcher(linked);
+  var runLinked = mLimiter(4);
+  var seen = {}, pending = [], linkedJobs = [], linkedDone = 0;
+
+  function queueChunk(chunk) {
+    var job = runLinked(function () {
+      return fetchChunk(chunk).then(function () {
+        linkedDone++;
+        mProgress(0.5 + 0.48 * (linkedDone / Math.max(linkedJobs.length, 1)));
+      });
+    });
+    job.catch(function () {}); // reported via Promise.all below
+    linkedJobs.push(job);
+  }
+  function addLinked(list, flush) {
+    list.forEach(function (id) {
+      if (!seen[id]) { seen[id] = true; pending.push(id); }
+    });
+    while (pending.length >= LINK_CHUNK || (flush && pending.length)) {
+      queueChunk(pending.splice(0, LINK_CHUNK));
+    }
+  }
+
+  var items = await mFetchItemsByIds(ids, q, function (batchItems) {
+    var found = [];
+    batchItems.forEach(function (it) { mLinkedIdsOf(it, found); });
+    addLinked(found, false);
+  });
+  addLinked([], true);
+  await Promise.all(linkedJobs);
+  return { items: items, linked: linked };
+}
+
 async function mFetchLinked(ids) {
   var out = {};
   var CHUNK = 25, PARALLEL = 4;
