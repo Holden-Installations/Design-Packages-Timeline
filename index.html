@@ -16,7 +16,12 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" />
-    <link rel="stylesheet" href="./css/styles.css" />
+    <!-- Auto version tag: new on every load, so users always get the latest
+         deployed JS/CSS straight away (about 80 KB compressed per load). -->
+    <script>
+      window.__assetVersion = String(Date.now());
+      document.write('<link rel="stylesheet" href="./css/styles.css?v=' + window.__assetVersion + '" />');
+    </script>
   </head>
   <body>
     <div class="hdr">
@@ -174,7 +179,9 @@
 
     <!-- PERF: html2canvas and jsPDF are now loaded on the first "Download PDF"
          click (see ensurePdfLibs in report-engine.js), not at startup. -->
-    <script src="./js/report-engine.js"></script>
-    <script src="./js/monday-integration.js"></script>
+    <script>
+      document.write('<script src="./js/report-engine.js?v=' + window.__assetVersion + '"><\/script>');
+      document.write('<script src="./js/monday-integration.js?v=' + window.__assetVersion + '"><\/script>');
+    </script>
   </body>
 </html>
