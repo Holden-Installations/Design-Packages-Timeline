@@ -27,7 +27,7 @@ Loaded data is cached per board in app storage.
 
 ## monday.com API version
 
-All monday.com calls use API version **2026-07**, the same as the n8n workflows (handover document, Section 9.1).
+All monday.com calls use API version **2026-07**.
 It is set in `js/monday-integration.js` (`var API_VERSION = "2026-07";`), and every call goes through
 `mondayApi()` in that file.
 
