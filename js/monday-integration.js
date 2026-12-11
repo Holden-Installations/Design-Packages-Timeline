@@ -29,7 +29,7 @@ AM.attach(monday);
 //   - Float(Days)    → float pill and sort order
 //   - Critical Call-Off Date (only once Supplier Lead Time is set)
 // =====================================================================
-var API_VERSION = "2025-04";
+var API_VERSION = "2026-07";
 
 // Request counter for the [Load timing] console summary.
 var mApiStats = { calls: 0 };
