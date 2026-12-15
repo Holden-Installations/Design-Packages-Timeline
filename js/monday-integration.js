@@ -1248,9 +1248,11 @@ function mBuildData() {
     var plannedStart = mDate(g("plannedStart"));
     // A blank stream date stays blank. Fall back only if the column is absent.
     var plannedTsStart = mState.pkgCol.plannedTsStart
-      ? mDate(g("plannedTsStart")) : plannedStart;
+      ? mDate(g("plannedTsStart"))
+      : plannedStart;
     var plannedDrawingStart = mState.pkgCol.plannedDrawingStart
-      ? mDate(g("plannedDrawingStart")) : plannedStart;
+      ? mDate(g("plannedDrawingStart"))
+      : plannedStart;
     var plannedFinish = mDate(g("plannedFinish"));
     // With a lead time, Critical Call-Off = Site Install − lead time.
     // Without one, the board's formula falls back to Site Install itself, so
@@ -1541,8 +1543,15 @@ computeAssessedList = function (data, asOfDate) {
     var m = mState.meta[p.name] || {};
     // A board status alone is not evidence that the required work is complete.
     var complete = appPackageComplete(p, asOfDate);
-    var tracked = [p.tsItems, p.dwItems, p.calcItems, p.smpItems, p.coItems]
-      .some(function (items) { return (items || []).length > 0; });
+    var tracked = [
+      p.tsItems,
+      p.dwItems,
+      p.calcItems,
+      p.smpItems,
+      p.coItems,
+    ].some(function (items) {
+      return (items || []).length > 0;
+    });
     a.dataIncomplete = !tracked || (m.section === "CLOSED" && !complete);
     a.closedByApp = m.section !== "CLOSED" && complete;
     a.isClosed = complete;
@@ -1743,8 +1752,7 @@ renderTimeline = function (tl, hideFloatPill) {
     "%;width:" +
     n.width +
     '%">Lead time not available</div>';
-  var marker =
-    'class="tl-zones scaled tl-reveal" style="clip-path:inset(0 100% 0 0 round 7px)">';
+  var marker = 'class="tl-zones scaled tl-reveal">';
   var i = html.indexOf(marker);
   return i < 0
     ? html

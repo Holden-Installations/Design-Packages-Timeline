@@ -3011,8 +3011,7 @@ function renderTimeline(tl, hideFloatPill) {
     tl.totalSpan +
     '">';
 
-  h +=
-    '<div class="tl-zones scaled tl-reveal" style="clip-path:inset(0 100% 0 0 round 7px)">';
+  h += '<div class="tl-zones scaled tl-reveal">';
   if (tl.greenPct > 0)
     h +=
       '<div class="tl-z-green" style="left:' +
@@ -3036,8 +3035,7 @@ function renderTimeline(tl, hideFloatPill) {
       '%"></div>';
   h += "</div>";
 
-  h +=
-    '<div class="tl-prog tl-reveal" style="clip-path:inset(0 100% 0 0 round 7px)">';
+  h += '<div class="tl-prog tl-reveal">';
   if (tl.donePct > 0)
     h +=
       '<div class="tl-done" style="left:' +
@@ -3944,13 +3942,7 @@ function applyPackageSearch() {
         body.dataset.searchWasOpen = String(body.classList.contains("open"));
       }
       if (count) {
-        if (!body.classList.contains("open")) {
-          setSearchSectionOpen(body, true);
-        }
-
-        body.querySelectorAll(".tl-reveal").forEach(function (bar) {
-          bar.style.clipPath = "inset(0 0% 0 0 round 7px)";
-        });
+        setSearchSectionOpen(body, true);
       }
     } else if (body.dataset.searchWasOpen != null) {
       setSearchSectionOpen(body, body.dataset.searchWasOpen === "true");
@@ -8621,10 +8613,6 @@ document.addEventListener("click", function (e) {
 
           glidePanel(b, !o, el);
           if (c) c.classList.toggle("open", !o);
-
-          if (!o) {
-            animateReportTimelineBars(b);
-          }
         }
       } else if (tog === "pkg") {
         var b = document.getElementById("exp-" + id);
