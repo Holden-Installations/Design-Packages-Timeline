@@ -1618,7 +1618,7 @@ function remainingApprovalForPackage(p, asOfDate) {
 
   var calloffRemaining = coOutstanding ? 1 : 0;
 
-  return Math.max(designRemaining, calloffRemaining);
+  return designRemaining + calloffRemaining;
 }
 
 function deliverableIsClosed(items, asOfDate) {
