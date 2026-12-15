@@ -297,6 +297,10 @@
       }
 
       function packagePlannedStart(p) {
+        // In monday mode preserve the explicit programme package date.
+        if (Object.prototype.hasOwnProperty.call(p, "programmePlannedStart")) {
+          return p.programmePlannedStart;
+        }
         var hasTs = !!(p.tsItems || []).length;
         var hasDw = !!(p.dwItems || []).length;
 
@@ -1410,7 +1414,7 @@
           .toUpperCase();
 
         if (status === "A") {
-          return it.cmtsRec || effectiveIssuedDate(it) || TODAY;
+          return it.cmtsRec || effectiveIssuedDate(it) || null;
         }
 
         if (isCloseOutRevision(it)) {
@@ -3204,7 +3208,7 @@
 
         var actualFinish = packageActualFinishDate(p, TODAY);
 
-        var allPackageComplete = allDesignComplete && coPlaced;
+        var allPackageComplete = allDesignComplete && coPlaced && !!actualFinish;
 
         var remainingApprovalDays = remainingApprovalForPackage(p, TODAY);
         var plannedFinish = packagePlannedFinish(p, planStart);
@@ -3255,6 +3259,12 @@
           }
         }
 
+        // Never fabricate a forecast or completion date for missing package data.
+        if (a.dataIncomplete) {
+          projectedFinish = null;
+          remainingApprovalDays = 0;
+        }
+
         var progressStart = workStart;
         var progressEndDate = allPackageComplete
           ? actualFinish
@@ -3265,7 +3275,9 @@
         var finishLabel;
         var finishDisplayDate = null;
 
-        if (allPackageComplete) {
+        if (a.dataIncomplete) {
+          finishLabel = "Data incomplete";
+        } else if (allPackageComplete) {
           finishLabel = "Complete";
           finishDisplayDate = projectedFinish;
         } else if (allDesignComplete && !coPlaced) {

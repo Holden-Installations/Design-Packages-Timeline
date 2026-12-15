@@ -60,6 +60,8 @@ function mondayApi(query, variables) {
 
 var M_PKG_COLS = {
   plannedStart: { re: /^planned start$/i },
+  plannedTsStart: { re: /^planned start t\.s\.?$/i },
+  plannedDrawingStart: { re: /^planned (?:start|strat) drawings?$/i },
   plannedFinish: { re: /^planned finish$/i },
   siteInstall: { re: /^site install/i },
   state: { re: /^package state$/i, type: "status" },
@@ -1244,6 +1246,11 @@ function mBuildData() {
 
     var site = mDate(g("siteInstall"));
     var plannedStart = mDate(g("plannedStart"));
+    // A blank stream date stays blank. Fall back only if the column is absent.
+    var plannedTsStart = mState.pkgCol.plannedTsStart
+      ? mDate(g("plannedTsStart")) : plannedStart;
+    var plannedDrawingStart = mState.pkgCol.plannedDrawingStart
+      ? mDate(g("plannedDrawingStart")) : plannedStart;
     var plannedFinish = mDate(g("plannedFinish"));
     // With a lead time, Critical Call-Off = Site Install − lead time.
     // Without one, the board's formula falls back to Site Install itself, so
@@ -1274,8 +1281,9 @@ function mBuildData() {
       designDuration: 0,
       leadFromOrder: lead || 0,
       leadFromDrawing: 0,
-      tsPlanned: plannedStart,
-      dwPlanned: plannedStart,
+      programmePlannedStart: plannedStart,
+      tsPlanned: plannedTsStart,
+      dwPlanned: plannedDrawingStart,
       coPlanned: plannedFinish,
       criticalDates: {
         techSub: critIssue,
@@ -1523,7 +1531,7 @@ function appPackageComplete(p, asOfDate) {
   });
   var co = calloffPlacementState(p, asOfDate);
   var coDone = !co.required || co.allPlaced;
-  return designDone && coDone;
+  return designDone && coDone && !!packageActualFinishDate(p, asOfDate);
 }
 
 computeAssessedList = function (data, asOfDate) {
@@ -1531,10 +1539,13 @@ computeAssessedList = function (data, asOfDate) {
     var a = assess(p, asOfDate);
     a.pkg = p;
     var m = mState.meta[p.name] || {};
-    // CHANGE 8: a package is closed when the board says Complete, OR when the
-    // app sees all design deliverables closed and all call-offs placed.
-    a.closedByApp = m.section !== "CLOSED" && appPackageComplete(p, asOfDate);
-    a.isClosed = m.section === "CLOSED" || a.closedByApp;
+    // A board status alone is not evidence that the required work is complete.
+    var complete = appPackageComplete(p, asOfDate);
+    var tracked = [p.tsItems, p.dwItems, p.calcItems, p.smpItems, p.coItems]
+      .some(function (items) { return (items || []).length > 0; });
+    a.dataIncomplete = !tracked || (m.section === "CLOSED" && !complete);
+    a.closedByApp = m.section !== "CLOSED" && complete;
+    a.isClosed = complete;
     if (m.section && m.section !== "CLOSED") a.section = m.section;
     if (m.float !== null && m.float !== undefined) a.minFloat = m.float;
     a.plannedNegFloat = m.leadKnown && m.float !== null && m.float < 0;
@@ -1549,7 +1560,10 @@ computePackageTimeline = function (a) {
   var tl = res.tl;
   if (a.isClosed) return res;
   if (!m.leadKnown) mNoLeadZones(a, res);
-  if (m.float === null || m.float === undefined) {
+  if (a.dataIncomplete) {
+    tl.floatLabel = "Data incomplete - verify package records";
+    tl.floatColor = "neutral";
+  } else if (m.float === null || m.float === undefined) {
     tl.floatLabel = "Float not available";
     tl.floatColor = "neutral";
   } else if (!m.leadKnown) {
@@ -1936,7 +1950,7 @@ async function mRender() {
 // Set M_USE_SAVED_COPY = false to switch this off.
 // =====================================================================
 var M_USE_SAVED_COPY = true;
-var M_CACHE_VERSION = 1; // bump if the shape of the fetched data changes
+var M_CACHE_VERSION = 2; // invalidate copies without the stream date mappings
 var M_CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 var M_CACHE_DB = "holden-design-packages-report";
 
