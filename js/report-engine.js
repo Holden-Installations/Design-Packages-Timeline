@@ -3962,7 +3962,7 @@
         closedAssessed,
         assessed,
       ) {
-        var h = '<div class="area-label">Open Packages</div>';
+        var h = '<div class="area-label package-search-open-label">Open Packages</div>';
         h += renderSection(
           "Level 3 Mitigation Required - Project Leads, Project Senior Management, Projects Director",
           "red",
@@ -3986,6 +3986,95 @@
         h += renderActions(assessed);
         return h;
       }
+
+      // Package search: presentation only; never filter the assessment data.
+      function packageSearchText(pkg) {
+        var fields = [pkg.name];
+        ["tsItems", "dwItems", "calcItems", "smpItems", "coItems", "rfiItems"]
+          .forEach(function (key) {
+            (pkg[key] || []).forEach(function (item) {
+              fields.push(item.ref, item.title);
+            });
+          });
+        return fields.filter(Boolean).join(" ").toLowerCase();
+      }
+
+      function setSearchSectionOpen(body, open) {
+        // Cancel any running section animation before setting its final state.
+        body._glideToken = (body._glideToken || 0) + 1;
+        ["display", "height", "opacity", "overflow", "transition", "transform", "transform-origin"]
+          .forEach(function (key) { body.style.removeProperty(key); });
+        body.classList.toggle("open", open);
+        var chevron = document.getElementById(body.id.replace(/^sb_/, "chv_"));
+        if (chevron) chevron.classList.toggle("open", open);
+      }
+
+      function applyPackageSearch() {
+        var input = document.getElementById("packageSearch");
+        var main = document.getElementById("mainBody");
+        var status = document.getElementById("packageSearchStatus");
+        if (!input || !main || !status) return;
+
+        var query = input.value.trim().toLowerCase();
+        var terms = query ? query.split(/\s+/) : [];
+        var matched = 0, total = 0, openMatches = 0, closedMatches = 0;
+        main.querySelectorAll(":scope > .section").forEach(function (section) {
+          var header = section.querySelector(":scope > .sec-hdr");
+          var body = section.querySelector(":scope > .sec-body");
+          if (!header || !body || !/^(S_|CS_)/.test(header.dataset.id || "")) return;
+          var rows = body.querySelectorAll(":scope > .pkg-row[data-package-search]");
+          var count = 0;
+          rows.forEach(function (row) {
+            var matches = terms.every(function (term) {
+              return row.dataset.packageSearch.indexOf(term) !== -1;
+            });
+            row.classList.toggle("package-search-hidden", !matches);
+            var detail = row.nextElementSibling;
+            if (detail && detail.classList.contains("pkg-expand")) {
+              detail.classList.toggle("package-search-hidden", !matches);
+            }
+            if (matches) count++;
+          });
+          total += rows.length;
+          matched += count;
+          if (header.dataset.id.indexOf("CS_") === 0) closedMatches += count;
+          else openMatches += count;
+          section.classList.toggle("package-search-hidden", !!query && count === 0);
+          var badge = header.querySelector(".sec-badge");
+          if (badge) {
+            if (query && badge.dataset.searchOriginal == null) {
+              badge.dataset.searchOriginal = badge.textContent;
+            }
+            if (query) badge.textContent = count + " of " + rows.length + " packages";
+            else if (badge.dataset.searchOriginal != null) {
+              badge.textContent = badge.dataset.searchOriginal;
+              delete badge.dataset.searchOriginal;
+            }
+          }
+          if (query) {
+            if (body.dataset.searchWasOpen == null) {
+              body.dataset.searchWasOpen = String(body.classList.contains("open"));
+            }
+            if (count && !body.classList.contains("open")) setSearchSectionOpen(body, true);
+          } else if (body.dataset.searchWasOpen != null) {
+            setSearchSectionOpen(body, body.dataset.searchWasOpen === "true");
+            delete body.dataset.searchWasOpen;
+          }
+        });
+
+        [[".package-search-open-label", openMatches], [".package-search-closed-label", closedMatches]]
+          .forEach(function (entry) {
+            var label = main.querySelector(entry[0]);
+            if (label) label.classList.toggle("package-search-hidden", !!query && !entry[1]);
+          });
+        status.hidden = !query;
+        status.textContent = query
+          ? (matched ? "Showing " + matched + " of " + total + " packages" : "No matching packages")
+            + ". Summary totals and action lists are unchanged."
+          : "";
+      }
+
+      document.getElementById("packageSearch").addEventListener("input", applyPackageSearch);
 
       function renderReport(data, title) {
         document.getElementById("upSec").style.display = "none";
@@ -4099,6 +4188,7 @@
           closedAssessed,
           assessed,
         );
+        applyPackageSearch();
         animateReportEntry();
         updateSummaryComparison(summaryCounts, previousSummaryCounts);
 
@@ -4242,7 +4332,8 @@
       function renderPkg(a, id) {
         var p = a.pkg;
         var tl = computePackageTimeline(a).tl;
-        var h = '<div class="pkg-row" data-tog="pkg" data-id="' + id + '">';
+        var h = '<div class="pkg-row" data-tog="pkg" data-id="' + id +
+          '" data-package-search="' + attr(packageSearchText(p)) + '">';
         h += "<div>";
         h += '<div class="pkg-name">' + esc(p.name) + "</div>";
         h += '<div style="margin-top:4px">' + floatPillMarkup(tl) + "</div>";
@@ -4949,7 +5040,8 @@
         } else {
           items.forEach(function (o, i) {
             var pid = id + "_" + i;
-            h2 += '<div class="pkg-row" data-tog="pkg" data-id="' + pid + '">';
+            h2 += '<div class="pkg-row" data-tog="pkg" data-id="' + pid +
+              '" data-package-search="' + attr(packageSearchText(o.pkg)) + '">';
             h2 += '<div><div class="pkg-name">' + esc(o.pkg.name) + "</div>";
 
             if (
@@ -5181,7 +5273,7 @@
           else asPlanned.push(outcome);
         });
 
-        var h = '<div class="area-label">Closed Packages</div>';
+        var h = '<div class="area-label package-search-closed-label">Closed Packages</div>';
 
         h += renderClosedPackageGroup(
           "Failed Mitigation",
@@ -7972,6 +8064,8 @@
       };
 
       function switchReportTab(tabName, skipIndicatorTransition) {
+        var packageSearch = document.getElementById("packageSearch");
+        if (packageSearch) packageSearch.hidden = tabName !== "project";
         Object.keys(REPORT_TABS).forEach(function (name) {
           var cfg = REPORT_TABS[name];
           var tabEl = document.getElementById(cfg.tab);

@@ -3834,3 +3834,15 @@
   border: 2px solid #b8e0f5; border-top-color: #0b3a55; animation: m-spin 0.8s linear infinite;
 }
 @keyframes m-spin { to { transform: rotate(360deg); } }
+
+      /* Package search (Project Report only). */
+      .hdr-search { width: 180px; min-width: 100px; max-width: 180px; }
+      .hdr-search:focus { outline: 2px solid #0099e1; outline-offset: 1px; }
+      .package-search-status { margin: 10px 0; font-size: 12px; color: var(--text2); }
+      .hdr-search[hidden], .package-search-status[hidden] { display: none !important; }
+      @media screen {
+        .package-search-hidden { display: none !important; }
+      }
+      @media print {
+        .hdr-search, .package-search-status { display: none !important; }
+      }

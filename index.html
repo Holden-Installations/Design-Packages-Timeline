@@ -88,6 +88,9 @@
         <select id="projectFilter" class="hdr-select no-pdf" aria-label="Project" style="display:none">
           <option value="">All projects</option>
         </select>
+        <input id="packageSearch" class="hdr-select hdr-search no-pdf" type="search"
+          aria-label="Search packages and deliverables" placeholder="Search packages..."
+          autocomplete="off" />
         <button id="refreshBtn" class="btn btnp no-pdf" type="button">Refresh</button>
       </div>
     </div>
@@ -129,6 +132,7 @@
           </div>
         </div>
         <div class="legend-items" id="timelineLegend"></div>
+        <div id="packageSearchStatus" class="package-search-status no-pdf" role="status" hidden></div>
         <div class="main" id="mainBody"></div>
       </div>
       <div
