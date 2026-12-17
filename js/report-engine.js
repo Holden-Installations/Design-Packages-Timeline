@@ -305,13 +305,11 @@ function ownItems(items) {
 }
 
 function packagePlannedStart(p) {
-  // Use the first applicable submission for EEMS03 and packages that
-  // inherit a uniquely sourced stream. Preserve other programme dates.
-  // The unresolved DH1100 programme exception can use a shared source date.
-  if (Object.prototype.hasOwnProperty.call(p, "programmePlannedStart") &&
-      (p.reportSharedDesign === true ||
-       (String(p.projectId) === "3293336835" &&
-        !/DH1100-Stud Walls$/i.test(p.name || "")))) {
+  // EEMS03: the design report starts at the first applicable submission,
+  // not the programme's preceding preparation activity.
+  if (String(p.projectId) === "3293336835" &&
+      Object.prototype.hasOwnProperty.call(p, "programmePlannedStart") &&
+      !/DH1100-Stud Walls$/i.test(p.name || "")) {
     var applicable = [];
     if ((p.tsItems || []).length) applicable.push(p.tsPlanned);
     if ((p.dwItems || []).length) applicable.push(p.dwPlanned);
@@ -4955,8 +4953,7 @@ function renderClosedPackageGroup(title, cls, items, secId, hideDot) {
                 ? "var(--amber)"
                 : "var(--green)";
 
-      // A planned date is not evidence that design actually started.
-      var closedStart = o.earliestIssue || null;
+      var closedStart = o.earliestIssue || planStart;
       var closedFinish = o.effectiveFinish || o.latestCO || closedStart;
 
       var closedTimeline = buildTimelineModel({
