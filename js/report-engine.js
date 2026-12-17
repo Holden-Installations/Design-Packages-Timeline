@@ -1377,11 +1377,13 @@ function isReissue(it) {
 function itemCompletionDate(it) {
   if (!it) return null;
 
-  if (it.constructionIssued) return it.constructionIssued;
-
   var status = String(it.statusRec || "")
     .trim()
     .toUpperCase();
+
+  // A rejected revision cannot complete its design stream.
+  if (status === "C") return null;
+  if (it.constructionIssued) return it.constructionIssued;
 
   if (status === "A") {
     return it.cmtsRec || effectiveIssuedDate(it) || null;
@@ -1406,31 +1408,15 @@ function resolveEffectiveLiveItem(revs) {
 
   var live = revs[revs.length - 1];
 
-  if (isCompleteItem(live)) {
-    return live;
+  // Only an unissued as-built placeholder may be ignored for design
+  // completion. A pending design/construction reissue is outstanding work.
+  var i = revs.length - 1;
+  while (i > 0 &&
+    /^AB\d+$/i.test(String(revs[i].rc || "").trim()) &&
+    !effectiveIssuedDate(revs[i])) {
+    i--;
   }
-
-  if (effectiveIssuedDate(live)) {
-    return live;
-  }
-
-  for (var i = revs.length - 2; i >= 0; i--) {
-    var prev = revs[i];
-
-    if (isCompleteItem(prev)) {
-      return prev;
-    }
-
-    if (
-      String(prev.statusRec || "")
-        .trim()
-        .toUpperCase() === "C"
-    ) {
-      break;
-    }
-  }
-
-  return live;
+  return revs[i];
 }
 
 function getEffectiveLiveItems(items) {
@@ -1453,9 +1439,7 @@ function designStreamsClosed(p, asOfDate) {
   function allRefsClosed(items) {
     var byRef = byRefSorted(items);
     return Object.keys(byRef).every(function (ref) {
-      var revs = byRef[ref];
-      var latest = revs[revs.length - 1];
-      return isCompleteItem(latest);
+      return isCompleteItem(resolveEffectiveLiveItem(byRef[ref]));
     });
   }
 
@@ -1923,8 +1907,7 @@ function assessDel(items, colPlanned, fI, asOfDate) {
   var earliestPlanned = null;
   refs.forEach(function (ref) {
     var revs = byRef[ref];
-    var live = revs[revs.length - 1];
-    var prev = revs.length > 1 ? revs[revs.length - 2] : null;
+    var live = resolveEffectiveLiveItem(revs);
     var issuedDate = effectiveIssuedDate(live);
     var initialPlanned = live.planned || null;
     var revisionDisplayState = getRevisionDisplayState(revs, live);
@@ -1951,9 +1934,6 @@ function assessDel(items, colPlanned, fI, asOfDate) {
     if (isCompleteItem(live)) {
       effClosed = true;
       effStatus = realStatusLetter(live);
-    } else if (!issuedDate && prev && isCompleteItem(prev)) {
-      effClosed = true;
-      effStatus = realStatusLetter(prev);
     }
 
     if (effClosed) {
@@ -5098,19 +5078,9 @@ function renderClosedSection(assessed) {
 
     var daysLateCO = latestCO && p.critCO ? wdays(p.critCO, latestCO) : null;
 
-    var allIssued = []
-      .concat(tsLive, dwLive, calcLive, smpLive)
-      .map(function (it) {
-        return itemStartDate(it);
-      })
-      .filter(function (d) {
-        return d;
-      });
-    var earliestIssue = allIssued.length
-      ? allIssued.reduce(function (m, d) {
-          return d < m ? d : m;
-        }, allIssued[0])
-      : null;
+    // A package begins on its earliest historical issue, not on its
+    // latest effective revision. Use the same rule as the active timeline.
+    var earliestIssue = getWorkStart(p, TODAY);
     var planStart = packagePlannedStart(p);
     var plannedFinish = packagePlannedFinish(p, planStart);
     var daysLateIssue =

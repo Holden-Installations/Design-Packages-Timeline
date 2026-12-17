@@ -1202,6 +1202,69 @@ function mRevisionItem(rec, ref, title, idx) {
   };
 }
 
+// API responses do not guarantee revision subitem order. Sort the
+// recognized revision series and use issue/planned dates to distinguish
+// repeated revision codes. Do not invent order for unknown code schemes.
+function mSortRevisionHistory(revs) {
+  function key(r) {
+    var match = String(r.rc || "").trim().toUpperCase().match(/^(P|C|AB)(\d+)$/);
+    if (!match) return null;
+    return [({ P: 0, C: 1, AB: 2 })[match[1]], Number(match[2])];
+  }
+  if (revs.some(function (r) { return !key(r); })) return revs;
+  return revs.slice().sort(function (a, b) {
+    var ak = key(a), bk = key(b);
+    var phase = ak[0] - bk[0] || ak[1] - bk[1];
+    if (phase) return phase;
+    var ad = a.issued || a.constructionIssued || a.planned;
+    var bd = b.issued || b.constructionIssued || b.planned;
+    if (ad && bd && +ad !== +bd) return +ad - +bd;
+    if (ad && !bd) return -1;
+    if (!ad && bd) return 1;
+    return a.rev - b.rev;
+  });
+}
+
+// Verified EEMS03 common technical submittals from the legacy report.
+// The references remain owned by their original package; reports inherit
+// their full revision chain, not duplicate documents or revision records.
+// Explicit project/scope/reference matching avoids cross-project inference.
+// Add future shared associations via a persistent relationship, not guesses.
+function mApplyEems03SharedTechnicalSubmittals(data) {
+  var specs = [
+    { scope: "Security Mesh", refs: [
+      "EEM1-DC03-HOL-ZZZ-ZZ-TS-A-08-20",
+      "EEM1-DC03-HOL-ZZZ-ZZ-TS-A-08-40"
+    ] },
+    { scope: "Ceilings", refs: [
+      "EEM1-DC03-HOL-ZZZ-ZZ-TS-A-08-10",
+      "EEM1-DC03-HOL-ZZZ-ZZ-TS-A-08-11"
+    ] }
+  ];
+  var pkgs = Object.values(data.pkgs || {}).filter(function (p) {
+    return p.projectId === "3293336835";
+  });
+  specs.forEach(function (spec) {
+    var family = pkgs.filter(function (p) {
+      return new RegExp("^2026-001 \\| EEMS03 - DH\\d{4}-" + spec.scope + "$", "i").test(p.name);
+    });
+    spec.refs.forEach(function (ref) {
+      var sources = family.filter(function (p) {
+        return ownItems(p.tsItems).some(function (it) { return it.ref === ref; });
+      });
+      if (sources.length !== 1) return;
+      var source = sources[0];
+      var history = ownItems(source.tsItems).filter(function (it) { return it.ref === ref; });
+      family.forEach(function (target) {
+        if (target === source || target.tsItems.some(function (it) { return it.ref === ref; })) return;
+        target.tsItems = target.tsItems.concat(history.map(function (it) {
+          return Object.assign({}, it, { sharedFromPackage: source.name });
+        }));
+      });
+    });
+  });
+}
+
 function mBuildData() {
   var raw = mState.raw;
   var linked = raw.linked;
@@ -1275,6 +1338,7 @@ function mBuildData() {
     var pkg = {
       name: name,
       mondayId: item.id,
+      projectId: String(L("project")[0] || ""),
       site: site,
       critCO: critCO,
       critIssue: critIssue,
@@ -1390,6 +1454,7 @@ function mBuildData() {
           },
         ];
       }
+      revs = mSortRevisionHistory(revs);
       revs.forEach(function (r, idx) {
         r.rev = idx;
         // No fallback to the package Planned Start: a revision without its own
@@ -1487,6 +1552,11 @@ function mBuildData() {
       },
     };
   });
+
+  // Apply known common references after all packages have been read.
+  // Never overwrite the explicit programme Planned Start or stream dates.
+  mApplyEems03SharedTechnicalSubmittals(data);
+  Object.values(data.pkgs).forEach(mApplyPackageChain);
 
   mState.projects = Object.keys(projects).sort();
   // Project name: the selected project, or the only project on the board,
