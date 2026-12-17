@@ -74,6 +74,7 @@ var M_PKG_COLS = {
   procurement: { re: /^procurement$/i, type: "board_relation" },
   callOffs: { re: /call-?offs?$/i, type: "board_relation" },
   project: { re: /^project$/i, type: "board_relation" },
+  sharedDeliverables: { re: /^shared design deliverables$/i, type: "board_relation" },
 };
 var M_SUB_COLS = {
   category: { re: /^category$/i },
@@ -1292,6 +1293,53 @@ function mApplyEems03ReportPlannedStarts(data) {
   });
 }
 
+// Resolve only explicit monday relationships to original deliverable item IDs.
+// Revision ownership stays with the original package, including future revisions.
+function mApplyExplicitSharedDesignDeliverables(data) {
+  var pkgs = Object.values(data.pkgs || {});
+  var stores = ["tsItems", "dwItems", "calcItems", "smpItems"];
+  var sources = new Map(), ambiguous = new Set(), issues = [];
+  pkgs.forEach(function (p) {
+    stores.forEach(function (store) {
+      ownItems(p[store]).forEach(function (r) {
+        if (!r.deliverableId) return;
+        var id = String(r.deliverableId), source = sources.get(id);
+        if (!source) {
+          source = { pkg: p, store: store, ref: r.ref, revisions: [] };
+          sources.set(id, source);
+        }
+        if (source.pkg !== p || source.store !== store || source.ref !== r.ref) {
+          ambiguous.add(id);
+          return;
+        }
+        source.revisions.push(r);
+      });
+    });
+  });
+  pkgs.forEach(function (target) {
+    var ids = new Set((target.sharedDeliverableIds || []).map(String));
+    ids.forEach(function (id) {
+      var source = sources.get(id);
+      if (!source || ambiguous.has(id) || !target.projectId ||
+          String(target.projectId) !== String(source.pkg.projectId)) {
+        issues.push({ package: target.name, deliverableId: id });
+        return;
+      }
+      if (source.pkg === target) return;
+      // A local deliverable with this reference takes precedence over shared data.
+      if (stores.some(function (store) {
+        return (target[store] || []).some(function (r) { return r.ref === source.ref; });
+      })) return;
+      target[source.store] = (target[source.store] || []).concat(
+        source.revisions.map(function (r) {
+          return Object.assign({}, r, { sharedFromPackage: source.pkg.name });
+        })
+      );
+    });
+  });
+  return issues;
+}
+
 function mBuildData() {
   var raw = mState.raw;
   var linked = raw.linked;
@@ -1365,6 +1413,7 @@ function mBuildData() {
     var pkg = {
       name: name,
       mondayId: item.id,
+      sharedDeliverableIds: L("sharedDeliverables").map(String),
       projectId: String(L("project")[0] || ""),
       site: site,
       critCO: critCO,
@@ -1504,6 +1553,7 @@ function mBuildData() {
       mResolveReviewTimes(revs, name, sub.name);
       revs.forEach(function (r) {
         r.revisionHistory = history;
+        r.deliverableId = String(sub.id);
         pkg[store].push(r);
       });
     });
@@ -1582,7 +1632,13 @@ function mBuildData() {
 
   // Apply known common references after all packages have been read.
   // Use the owning package's planned issue date for inherited submissions.
-  mApplyEems03SharedTechnicalSubmittals(data);
+  if (mState.pkgCol.sharedDeliverables) {
+    var sharedIssues = mApplyExplicitSharedDesignDeliverables(data);
+    if (sharedIssues.length) console.warn("Unresolved shared design deliverables", sharedIssues);
+  } else {
+    // Compatibility only for boards without the explicit relationship column.
+    mApplyEems03SharedTechnicalSubmittals(data);
+  }
   mApplyEems03ReportPlannedStarts(data);
   Object.values(data.pkgs).forEach(mApplyPackageChain);
 
@@ -2056,7 +2112,7 @@ async function mRender() {
 // Set M_USE_SAVED_COPY = false to switch this off.
 // =====================================================================
 var M_USE_SAVED_COPY = true;
-var M_CACHE_VERSION = 2; // invalidate copies without the stream date mappings
+var M_CACHE_VERSION = 3; // invalidate copies without explicit shared deliverable links
 var M_CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 var M_CACHE_DB = "holden-design-packages-report";
 
