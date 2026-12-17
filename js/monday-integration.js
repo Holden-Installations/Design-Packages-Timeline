@@ -74,7 +74,10 @@ var M_PKG_COLS = {
   procurement: { re: /^procurement$/i, type: "board_relation" },
   callOffs: { re: /call-?offs?$/i, type: "board_relation" },
   project: { re: /^project$/i, type: "board_relation" },
-  sharedDeliverables: { re: /^shared design deliverables$/i, type: "board_relation" },
+  sharedDeliverables: {
+    re: /^shared design deliverables$/i,
+    type: "board_relation",
+  },
 };
 var M_SUB_COLS = {
   category: { re: /^category$/i },
@@ -1208,13 +1211,22 @@ function mRevisionItem(rec, ref, title, idx) {
 // repeated revision codes. Do not invent order for unknown code schemes.
 function mSortRevisionHistory(revs) {
   function key(r) {
-    var match = String(r.rc || "").trim().toUpperCase().match(/^(P|C|AB)(\d+)$/);
+    var match = String(r.rc || "")
+      .trim()
+      .toUpperCase()
+      .match(/^(P|C|AB)(\d+)$/);
     if (!match) return null;
-    return [({ P: 0, C: 1, AB: 2 })[match[1]], Number(match[2])];
+    return [{ P: 0, C: 1, AB: 2 }[match[1]], Number(match[2])];
   }
-  if (revs.some(function (r) { return !key(r); })) return revs;
+  if (
+    revs.some(function (r) {
+      return !key(r);
+    })
+  )
+    return revs;
   return revs.slice().sort(function (a, b) {
-    var ak = key(a), bk = key(b);
+    var ak = key(a),
+      bk = key(b);
     var phase = ak[0] - bk[0] || ak[1] - bk[1];
     if (phase) return phase;
     var ad = a.issued || a.constructionIssued || a.planned;
@@ -1233,34 +1245,55 @@ function mSortRevisionHistory(revs) {
 // Add future shared associations via a persistent relationship, not guesses.
 function mApplyEems03SharedTechnicalSubmittals(data) {
   var specs = [
-    { scope: "Security Mesh", refs: [
-      "EEM1-DC03-HOL-ZZZ-ZZ-TS-A-08-20",
-      "EEM1-DC03-HOL-ZZZ-ZZ-TS-A-08-40"
-    ] },
-    { scope: "Ceilings", refs: [
-      "EEM1-DC03-HOL-ZZZ-ZZ-TS-A-08-10",
-      "EEM1-DC03-HOL-ZZZ-ZZ-TS-A-08-11"
-    ] }
+    {
+      scope: "Security Mesh",
+      refs: [
+        "EEM1-DC03-HOL-ZZZ-ZZ-TS-A-08-20",
+        "EEM1-DC03-HOL-ZZZ-ZZ-TS-A-08-40",
+      ],
+    },
+    {
+      scope: "Ceilings",
+      refs: [
+        "EEM1-DC03-HOL-ZZZ-ZZ-TS-A-08-10",
+        "EEM1-DC03-HOL-ZZZ-ZZ-TS-A-08-11",
+      ],
+    },
   ];
   var pkgs = Object.values(data.pkgs || {}).filter(function (p) {
     return p.projectId === "3293336835";
   });
   specs.forEach(function (spec) {
     var family = pkgs.filter(function (p) {
-      return new RegExp("^2026-001 \\| EEMS03 - DH\\d{4}-" + spec.scope + "$", "i").test(p.name);
+      return new RegExp(
+        "^2026-001 \\| EEMS03 - DH\\d{4}-" + spec.scope + "$",
+        "i",
+      ).test(p.name);
     });
     spec.refs.forEach(function (ref) {
       var sources = family.filter(function (p) {
-        return ownItems(p.tsItems).some(function (it) { return it.ref === ref; });
+        return ownItems(p.tsItems).some(function (it) {
+          return it.ref === ref;
+        });
       });
       if (sources.length !== 1) return;
       var source = sources[0];
-      var history = ownItems(source.tsItems).filter(function (it) { return it.ref === ref; });
+      var history = ownItems(source.tsItems).filter(function (it) {
+        return it.ref === ref;
+      });
       family.forEach(function (target) {
-        if (target === source || target.tsItems.some(function (it) { return it.ref === ref; })) return;
-        target.tsItems = target.tsItems.concat(history.map(function (it) {
-          return Object.assign({}, it, { sharedFromPackage: source.name });
-        }));
+        if (
+          target === source ||
+          target.tsItems.some(function (it) {
+            return it.ref === ref;
+          })
+        )
+          return;
+        target.tsItems = target.tsItems.concat(
+          history.map(function (it) {
+            return Object.assign({}, it, { sharedFromPackage: source.name });
+          }),
+        );
       });
     });
   });
@@ -1271,7 +1304,11 @@ function mApplyEems03ReportPlannedStarts(data) {
   var pkgs = Object.values(data.pkgs || {}).filter(function (p) {
     return String(p.projectId) === "3293336835";
   });
-  var byName = new Map(pkgs.map(function (p) { return [p.name, p]; }));
+  var byName = new Map(
+    pkgs.map(function (p) {
+      return [p.name, p];
+    }),
+  );
   pkgs.forEach(function (p) {
     if (!Object.prototype.hasOwnProperty.call(p, "programmeTsPlanned")) {
       p.programmeTsPlanned = p.tsPlanned;
@@ -1279,13 +1316,20 @@ function mApplyEems03ReportPlannedStarts(data) {
   });
   pkgs.forEach(function (p) {
     var items = p.tsItems || [];
-    var shared = items.filter(function (it) { return it.sharedFromPackage; });
+    var shared = items.filter(function (it) {
+      return it.sharedFromPackage;
+    });
     if (!shared.length) return;
     var dates = [];
     if (ownItems(items).length) dates.push(p.programmeTsPlanned);
     shared.forEach(function (it) {
       var owner = byName.get(it.sharedFromPackage);
-      if (owner && ownItems(owner.tsItems).some(function (r) { return r.ref === it.ref; })) {
+      if (
+        owner &&
+        ownItems(owner.tsItems).some(function (r) {
+          return r.ref === it.ref;
+        })
+      ) {
         dates.push(owner.programmeTsPlanned);
       }
     });
@@ -1298,17 +1342,24 @@ function mApplyEems03ReportPlannedStarts(data) {
 function mApplyExplicitSharedDesignDeliverables(data) {
   var pkgs = Object.values(data.pkgs || {});
   var stores = ["tsItems", "dwItems", "calcItems", "smpItems"];
-  var sources = new Map(), ambiguous = new Set(), issues = [];
+  var sources = new Map(),
+    ambiguous = new Set(),
+    issues = [];
   pkgs.forEach(function (p) {
     stores.forEach(function (store) {
       ownItems(p[store]).forEach(function (r) {
         if (!r.deliverableId) return;
-        var id = String(r.deliverableId), source = sources.get(id);
+        var id = String(r.deliverableId),
+          source = sources.get(id);
         if (!source) {
           source = { pkg: p, store: store, ref: r.ref, revisions: [] };
           sources.set(id, source);
         }
-        if (source.pkg !== p || source.store !== store || source.ref !== r.ref) {
+        if (
+          source.pkg !== p ||
+          source.store !== store ||
+          source.ref !== r.ref
+        ) {
           ambiguous.add(id);
           return;
         }
@@ -1320,20 +1371,29 @@ function mApplyExplicitSharedDesignDeliverables(data) {
     var ids = new Set((target.sharedDeliverableIds || []).map(String));
     ids.forEach(function (id) {
       var source = sources.get(id);
-      if (!source || ambiguous.has(id) || !target.projectId ||
-          String(target.projectId) !== String(source.pkg.projectId)) {
+      if (
+        !source ||
+        ambiguous.has(id) ||
+        !target.projectId ||
+        String(target.projectId) !== String(source.pkg.projectId)
+      ) {
         issues.push({ package: target.name, deliverableId: id });
         return;
       }
       if (source.pkg === target) return;
       // A local deliverable with this reference takes precedence over shared data.
-      if (stores.some(function (store) {
-        return (target[store] || []).some(function (r) { return r.ref === source.ref; });
-      })) return;
+      if (
+        stores.some(function (store) {
+          return (target[store] || []).some(function (r) {
+            return r.ref === source.ref;
+          });
+        })
+      )
+        return;
       target[source.store] = (target[source.store] || []).concat(
         source.revisions.map(function (r) {
           return Object.assign({}, r, { sharedFromPackage: source.pkg.name });
-        })
+        }),
       );
     });
   });
@@ -1634,7 +1694,8 @@ function mBuildData() {
   // Use the owning package's planned issue date for inherited submissions.
   if (mState.pkgCol.sharedDeliverables) {
     var sharedIssues = mApplyExplicitSharedDesignDeliverables(data);
-    if (sharedIssues.length) console.warn("Unresolved shared design deliverables", sharedIssues);
+    if (sharedIssues.length)
+      console.warn("Unresolved shared design deliverables", sharedIssues);
   } else {
     // Compatibility only for boards without the explicit relationship column.
     mApplyEems03SharedTechnicalSubmittals(data);
@@ -1677,6 +1738,7 @@ function appPackageComplete(p, asOfDate) {
   if (!hasAnyRecords) return false;
   var live = getEffectiveLiveItems(
     deliverableItemsAsOf(p.tsItems, asOfDate),
+    true,
   ).concat(
     getEffectiveLiveItems(deliverableItemsAsOf(p.dwItems, asOfDate)),
     getEffectiveLiveItems(deliverableItemsAsOf(p.calcItems, asOfDate)),
