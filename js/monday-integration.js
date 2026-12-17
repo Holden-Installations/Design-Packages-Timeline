@@ -1265,6 +1265,33 @@ function mApplyEems03SharedTechnicalSubmittals(data) {
   });
 }
 
+// Report-only effective technical submission dates for verified shared references.
+function mApplyEems03ReportPlannedStarts(data) {
+  var pkgs = Object.values(data.pkgs || {}).filter(function (p) {
+    return String(p.projectId) === "3293336835";
+  });
+  var byName = new Map(pkgs.map(function (p) { return [p.name, p]; }));
+  pkgs.forEach(function (p) {
+    if (!Object.prototype.hasOwnProperty.call(p, "programmeTsPlanned")) {
+      p.programmeTsPlanned = p.tsPlanned;
+    }
+  });
+  pkgs.forEach(function (p) {
+    var items = p.tsItems || [];
+    var shared = items.filter(function (it) { return it.sharedFromPackage; });
+    if (!shared.length) return;
+    var dates = [];
+    if (ownItems(items).length) dates.push(p.programmeTsPlanned);
+    shared.forEach(function (it) {
+      var owner = byName.get(it.sharedFromPackage);
+      if (owner && ownItems(owner.tsItems).some(function (r) { return r.ref === it.ref; })) {
+        dates.push(owner.programmeTsPlanned);
+      }
+    });
+    p.tsPlanned = earliestDate(dates);
+  });
+}
+
 function mBuildData() {
   var raw = mState.raw;
   var linked = raw.linked;
@@ -1554,8 +1581,9 @@ function mBuildData() {
   });
 
   // Apply known common references after all packages have been read.
-  // Never overwrite the explicit programme Planned Start or stream dates.
+  // Use the owning package's planned issue date for inherited submissions.
   mApplyEems03SharedTechnicalSubmittals(data);
+  mApplyEems03ReportPlannedStarts(data);
   Object.values(data.pkgs).forEach(mApplyPackageChain);
 
   mState.projects = Object.keys(projects).sort();

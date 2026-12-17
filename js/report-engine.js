@@ -305,7 +305,17 @@ function ownItems(items) {
 }
 
 function packagePlannedStart(p) {
-  // In monday mode preserve the explicit programme package date.
+  // EEMS03: the design report starts at the first applicable submission,
+  // not the programme's preceding preparation activity.
+  if (String(p.projectId) === "3293336835" &&
+      Object.prototype.hasOwnProperty.call(p, "programmePlannedStart") &&
+      !/DH1100-Stud Walls$/i.test(p.name || "")) {
+    var applicable = [];
+    if ((p.tsItems || []).length) applicable.push(p.tsPlanned);
+    if ((p.dwItems || []).length) applicable.push(p.dwPlanned);
+    if (applicable.length) return earliestDate(applicable);
+  }
+  // Other projects preserve the explicit programme package date.
   if (Object.prototype.hasOwnProperty.call(p, "programmePlannedStart")) {
     return p.programmePlannedStart;
   }
