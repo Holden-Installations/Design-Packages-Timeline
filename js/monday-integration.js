@@ -1292,6 +1292,81 @@ function mApplyEems03ReportPlannedStarts(data) {
   });
 }
 
+// Restore the legacy family-based sharing, but isolate projects and levels.
+// We never replace an existing stream, use inherited copies as source records,
+// share call-offs/RFIs, or infer a location-specific drawing as a common one.
+function mApplyProjectSharedDesignLinks(data) {
+  var families = new Map();
+  var streams = ["tsItems", "dwItems", "calcItems", "smpItems"];
+  var plannedFields = { tsItems: "tsPlanned", dwItems: "dwPlanned" };
+
+  Object.values(data.pkgs || {}).forEach(function (p) {
+    var projectId = String(p.projectId || "").trim();
+    if (!projectId) return;
+    // The adapter adds "project name - " to each package name.
+    var scope = String(p.name || "").replace(/^.*?\s+-\s+/, "");
+    var tokens = packageNameDesignTokens({name: scope});
+    var level = extractPackageLevel(scope);
+    if (!tokens.length) return;
+    // Keep location class distinct: the legacy tokenizer drops "DH",
+    // which must not make DH and FOH packages equivalent.
+    var area = /\bFOH\b/i.test(scope) ? "foh" :
+      /\bDH(?:\d+)?\b/i.test(scope) ? "dh" : "";
+    var key = JSON.stringify([projectId, tokens.join("|"), level || "", area]);
+    if (!families.has(key)) families.set(key, []);
+    families.get(key).push(p);
+    if (!Object.prototype.hasOwnProperty.call(p, "programmeTsPlanned")) {
+      p.programmeTsPlanned = p.tsPlanned;
+    }
+    if (!Object.prototype.hasOwnProperty.call(p, "programmeDwPlanned")) {
+      p.programmeDwPlanned = p.dwPlanned;
+    }
+  });
+
+  families.forEach(function (family) {
+    if (family.length < 2) return;
+    streams.forEach(function (stream) {
+      // Only a unique owning package can be the source. Ambiguous source
+      // documents require explicit data relationships, not an arbitrary choice.
+      var sources = family.filter(function (p) {
+        return ownItems(p[stream]).length > 0;
+      });
+      if (sources.length !== 1) return;
+      var source = sources[0];
+      var sourceItems = ownItems(source[stream]);
+      if (!sourceItems.length || !sourceItems.every(function (it) {
+        return String(it.ref || "").trim();
+      })) return;
+
+      // Drawings specific to a hall or floor do not become shared just
+      // because the target does not have drawings. Only generic zone refs
+      // are eligible for automatic drawing inheritance.
+      if (stream === "dwItems" && !sourceItems.every(function (it) {
+        return /(?:^|-)(?:ZZ|XX)(?=-)/i.test(String(it.ref || ""));
+      })) return;
+
+      family.forEach(function (target) {
+        if (target === source || (target[stream] || []).length) return;
+        target[stream] = sourceItems.map(function (it) {
+          return Object.assign({}, it, {
+            sharedFromPackage: source.name,
+            sharedFromProject: String(source.projectId),
+            sharedInferred: true
+          });
+        });
+        var field = plannedFields[stream];
+        if (field) {
+          // A blank source date stays blank. Never borrow the recipient's
+          // planned date for a submission owned by another package.
+          var rawField = stream === "tsItems" ? "programmeTsPlanned" : "programmeDwPlanned";
+          target[field] = source[rawField] || null;
+          target.reportSharedDesign = true;
+        }
+      });
+    });
+  });
+}
+
 function mBuildData() {
   var raw = mState.raw;
   var linked = raw.linked;
@@ -1584,6 +1659,7 @@ function mBuildData() {
   // Use the owning package's planned issue date for inherited submissions.
   mApplyEems03SharedTechnicalSubmittals(data);
   mApplyEems03ReportPlannedStarts(data);
+  mApplyProjectSharedDesignLinks(data);
   Object.values(data.pkgs).forEach(mApplyPackageChain);
 
   mState.projects = Object.keys(projects).sort();
