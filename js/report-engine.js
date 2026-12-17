@@ -1413,27 +1413,41 @@ function itemStartDate(it) {
   return effectiveIssuedDate(it);
 }
 
-function resolveEffectiveLiveItem(revs) {
+function resolveEffectiveLiveItem(revs, approvedTechSub) {
   if (!revs || !revs.length) return null;
 
   var live = revs[revs.length - 1];
 
-  // Only an unissued as-built placeholder may be ignored for design
-  // completion. A pending design/construction reissue is outstanding work.
+  // An unissued as-built placeholder does not reopen design.
+  // Technical submissions have a separate, narrowly scoped C01 rule below.
   var i = revs.length - 1;
   while (i > 0 &&
     /^AB\d+$/i.test(String(revs[i].rc || "").trim()) &&
     !effectiveIssuedDate(revs[i])) {
     i--;
   }
+  // A first construction issue of a Status A technical submission does not
+  // reopen approval. Do not ignore a pending drawing C01, later C revision,
+  // rejected/conditional approval, or an already-issued C01.
+  if (approvedTechSub && i > 0) {
+    var pending = revs[i], approved = revs[i - 1];
+    if (/^C01$/i.test(String(pending.rc || "").trim()) &&
+        !effectiveIssuedDate(pending) &&
+        !String(pending.statusRec || "").trim() &&
+        /^P\d+$/i.test(String(approved.rc || "").trim()) &&
+        String(approved.statusRec || "").trim().toUpperCase() === "A" &&
+        effectiveIssuedDate(approved) && isCompleteItem(approved)) {
+      return approved;
+    }
+  }
   return revs[i];
 }
 
-function getEffectiveLiveItems(items) {
+function getEffectiveLiveItems(items, approvedTechSub) {
   var byRef = byRefSorted(items);
   return Object.values(byRef)
     .map(function (revs) {
-      return resolveEffectiveLiveItem(revs);
+      return resolveEffectiveLiveItem(revs, approvedTechSub);
     })
     .filter(function (it) {
       return it;
@@ -1446,15 +1460,15 @@ function designStreamsClosed(p, asOfDate) {
   var calcAsOf = deliverableItemsAsOf(p.calcItems, asOfDate);
   var smpAsOf = deliverableItemsAsOf(p.smpItems, asOfDate);
 
-  function allRefsClosed(items) {
+  function allRefsClosed(items, approvedTechSub) {
     var byRef = byRefSorted(items);
     return Object.keys(byRef).every(function (ref) {
-      return isCompleteItem(resolveEffectiveLiveItem(byRef[ref]));
+      return isCompleteItem(resolveEffectiveLiveItem(byRef[ref], approvedTechSub));
     });
   }
 
   return (
-    (tsAsOf.length === 0 || allRefsClosed(tsAsOf)) &&
+    (tsAsOf.length === 0 || allRefsClosed(tsAsOf, true)) &&
     (dwAsOf.length === 0 || allRefsClosed(dwAsOf)) &&
     (calcAsOf.length === 0 || allRefsClosed(calcAsOf)) &&
     (smpAsOf.length === 0 || allRefsClosed(smpAsOf))
@@ -1581,8 +1595,8 @@ function remainingApprovalForItem(it, p, asOfDate) {
   return full;
 }
 
-function remainingApprovalForItems(items, p, asOfDate) {
-  var liveItems = getEffectiveLiveItems(deliverableItemsAsOf(items, asOfDate));
+function remainingApprovalForItems(items, p, asOfDate, approvedTechSub) {
+  var liveItems = getEffectiveLiveItems(deliverableItemsAsOf(items, asOfDate), approvedTechSub);
 
   if (!liveItems.length) {
     return 0;
@@ -1594,7 +1608,7 @@ function remainingApprovalForItems(items, p, asOfDate) {
 }
 
 function remainingApprovalForPackage(p, asOfDate) {
-  var tsRemaining = remainingApprovalForItems(p.tsItems, p, asOfDate);
+  var tsRemaining = remainingApprovalForItems(p.tsItems, p, asOfDate, true);
   var dwRemaining = remainingApprovalForItems(p.dwItems, p, asOfDate);
   var calcRemaining = remainingApprovalForItems(p.calcItems, p, asOfDate);
   var smpRemaining = remainingApprovalForItems(p.smpItems, p, asOfDate);
@@ -1615,8 +1629,8 @@ function remainingApprovalForPackage(p, asOfDate) {
   return designRemaining + calloffRemaining;
 }
 
-function deliverableIsClosed(items, asOfDate) {
-  var liveItems = getEffectiveLiveItems(deliverableItemsAsOf(items, asOfDate));
+function deliverableIsClosed(items, asOfDate, approvedTechSub) {
+  var liveItems = getEffectiveLiveItems(deliverableItemsAsOf(items, asOfDate), approvedTechSub);
 
   return (
     liveItems.length > 0 &&
@@ -1626,7 +1640,7 @@ function deliverableIsClosed(items, asOfDate) {
   );
 }
 
-function designFloatForItems(items, p, asOfDate, baseCalloffFloat) {
+function designFloatForItems(items, p, asOfDate, baseCalloffFloat, approvedTechSub) {
   if (
     !items.length ||
     baseCalloffFloat === null ||
@@ -1635,11 +1649,11 @@ function designFloatForItems(items, p, asOfDate, baseCalloffFloat) {
     return null;
   }
 
-  if (deliverableIsClosed(items, asOfDate)) {
+  if (deliverableIsClosed(items, asOfDate, approvedTechSub)) {
     return null;
   }
 
-  var remaining = remainingApprovalForItems(items, p, asOfDate);
+  var remaining = remainingApprovalForItems(items, p, asOfDate, approvedTechSub);
 
   return baseCalloffFloat - remaining;
 }
@@ -1887,7 +1901,7 @@ function deliverableItemsAsOfUncached(items, asOfDate) {
 // ============================================================
 // 07. ASSESSMENT ENGINE
 // ============================================================
-function assessDel(items, colPlanned, fI, asOfDate) {
+function assessDel(items, colPlanned, fI, asOfDate, approvedTechSub) {
   asOfDate = asOfDate || TODAY;
   items = deliverableItemsAsOf(items, asOfDate);
   if (!items.length) return { hasItems: false };
@@ -1917,7 +1931,7 @@ function assessDel(items, colPlanned, fI, asOfDate) {
   var earliestPlanned = null;
   refs.forEach(function (ref) {
     var revs = byRef[ref];
-    var live = resolveEffectiveLiveItem(revs);
+    var live = resolveEffectiveLiveItem(revs, approvedTechSub);
     var issuedDate = effectiveIssuedDate(live);
     var initialPlanned = live.planned || null;
     var revisionDisplayState = getRevisionDisplayState(revs, live);
@@ -2174,7 +2188,7 @@ function packageActualFinishDate(p, asOfDate) {
   });
 
   var liveDesignItems = getEffectiveLiveItems(
-    deliverableItemsAsOf(p.tsItems, asOfDate),
+    deliverableItemsAsOf(p.tsItems, asOfDate), true,
   ).concat(
     getEffectiveLiveItems(deliverableItemsAsOf(p.dwItems, asOfDate)),
     getEffectiveLiveItems(deliverableItemsAsOf(p.calcItems, asOfDate)),
@@ -2343,15 +2357,17 @@ function assessDesignStream(
   asOfDate,
   availableToCalloff,
   plannedStartReached,
+  approvedTechSub,
 ) {
   var float = designFloatForItems(
     ownItems(items),
     pkg,
     asOfDate,
     availableToCalloff,
+    approvedTechSub,
   );
 
-  var assessment = assessDel(items, plannedDate, float, asOfDate);
+  var assessment = assessDel(items, plannedDate, float, asOfDate, approvedTechSub);
 
   var section = sectionFromFloatAndIssue(
     float,
@@ -2487,6 +2503,7 @@ function assess(pkg, asOfDate) {
     asOfDate,
     availableToCalloff,
     plannedStartReached,
+    true,
   );
 
   var dw = assessDesignStream(
@@ -3070,7 +3087,7 @@ function computePackageTimeline(a) {
   var dwAsOf = deliverableItemsAsOf(p.dwItems, TODAY);
   var calcAsOf = deliverableItemsAsOf(p.calcItems, TODAY);
   var smpAsOf = deliverableItemsAsOf(p.smpItems, TODAY);
-  var liveDesignItems = getEffectiveLiveItems(tsAsOf).concat(
+  var liveDesignItems = getEffectiveLiveItems(tsAsOf, true).concat(
     getEffectiveLiveItems(dwAsOf),
     getEffectiveLiveItems(calcAsOf),
     getEffectiveLiveItems(smpAsOf),
@@ -5035,7 +5052,7 @@ function renderClosedSection(assessed) {
 
     if (!a.isClosed) return;
 
-    var tsLive = getEffectiveLiveItems(deliverableItemsAsOf(p.tsItems, TODAY));
+    var tsLive = getEffectiveLiveItems(deliverableItemsAsOf(p.tsItems, TODAY), true);
     var dwLive = getEffectiveLiveItems(deliverableItemsAsOf(p.dwItems, TODAY));
     var calcLive = getEffectiveLiveItems(
       deliverableItemsAsOf(p.calcItems, TODAY),
@@ -5206,7 +5223,7 @@ function collectActionTasksUncached(assessed) {
     var byRef = byRefSorted(deliverableItemsAsOf(items, TODAY));
 
     Object.values(byRef).forEach(function (revs) {
-      var live = resolveEffectiveLiveItem(revs);
+      var live = resolveEffectiveLiveItem(revs, typeLabel === "Tech Sub");
       if (!live || isCompleteItem(live) || effectiveIssuedDate(live)) return;
 
       var ps = prevStatus(revs, live);
@@ -5235,7 +5252,7 @@ function collectActionTasksUncached(assessed) {
   function collectAddressTasks(items, typeLabel, fI, pkgName) {
     var byRef = byRefSorted(deliverableItemsAsOf(items, TODAY));
     Object.values(byRef).forEach(function (revs) {
-      var live = resolveEffectiveLiveItem(revs);
+      var live = resolveEffectiveLiveItem(revs, typeLabel === "Tech Sub");
       if (!live || isCompleteItem(live)) return;
       if (
         !(effectiveIssuedDate(live) && live.statusRec === "C" && live.cmtsRec)
@@ -5260,7 +5277,7 @@ function collectActionTasksUncached(assessed) {
   function collectChaseTasks(items, typeLabel, fI, pkgName) {
     var byRef = byRefSorted(deliverableItemsAsOf(items, TODAY));
     Object.values(byRef).forEach(function (revs) {
-      var live = resolveEffectiveLiveItem(revs);
+      var live = resolveEffectiveLiveItem(revs, typeLabel === "Tech Sub");
       if (!live || isCompleteItem(live)) return;
       var issuedDate = effectiveIssuedDate(live);
       if (!issuedDate || !live.cmtsBy || live.cmtsRec) return;
@@ -5312,8 +5329,9 @@ function collectActionTasksUncached(assessed) {
   function collectConstructionIssueTasks(items, typeLabel, fI, pkgName) {
     var byRef = byRefSorted(deliverableItemsAsOf(items, TODAY));
     Object.values(byRef).forEach(function (revs) {
-      var live = resolveEffectiveLiveItem(revs);
+      var live = resolveEffectiveLiveItem(revs, typeLabel === "Tech Sub");
       if (!live) return;
+      if (typeLabel === "Tech Sub" && live !== resolveEffectiveLiveItem(revs)) return;
       if (
         !(
           (live.statusRec === "A" || live.statusRec === "B") &&
@@ -6360,7 +6378,7 @@ function collectClientOutstandingProblems(assessed, asOfDate) {
 
     Object.keys(groupedItems).forEach(function (reference) {
       var revisions = groupedItems[reference];
-      var live = resolveEffectiveLiveItem(revisions);
+      var live = resolveEffectiveLiveItem(revisions, typeLabel === "Tech Sub");
 
       if (!live || isCompleteItem(live)) return;
 
